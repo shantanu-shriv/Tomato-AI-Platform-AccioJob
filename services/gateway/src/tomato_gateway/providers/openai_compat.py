@@ -1,0 +1,372 @@
+import json
+import time
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+
+from tomato_gateway.providers.base import (
+    BaseProviderAdapter,
+    ProviderCompletionResult,
+    ProviderError,
+    ProviderStreamSession,
+    is_retryable_status,
+)
+from tomato_gateway.providers.tokens import estimate_messages_tokens, estimate_text_tokens
+
+
+def _extract_error_message(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])
+            if isinstance(err, str):
+                return err
+            if data.get("message"):
+                return str(data["message"])
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            err = data[0].get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])
+    except (ValueError, TypeError, KeyError):
+        return resp.text[:400] or f"Upstream HTTP {resp.status_code}"
+    return resp.text[:400] or f"Upstream HTTP {resp.status_code}"
+
+
+def _normalize_tool_calls(tool_calls: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not tool_calls:
+        return []
+    normalized: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        tc_copy = dict(tc)
+        if not tc_copy.get("id"):
+            tc_copy["id"] = f"call_{uuid.uuid4().hex[:16]}"
+        if not tc_copy.get("type"):
+            tc_copy["type"] = "function"
+        fn = tc_copy.get("function")
+        if isinstance(fn, dict) and not isinstance(fn.get("arguments"), str):
+            fn = dict(fn)
+            fn["arguments"] = json.dumps(fn.get("arguments", {}))
+            tc_copy["function"] = fn
+        normalized.append(tc_copy)
+    return normalized
+
+
+class OpenAICompatAdapter(BaseProviderAdapter):
+    """
+    Adapter for OpenAI-compatible chat/completions endpoints:
+    OpenAI, Groq, OpenRouter, and Google Gemini (OpenAI-compat endpoint).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        api_key: str,
+        base_url: str,
+        client: httpx.AsyncClient,
+        timeout_seconds: float = 30.0,
+        extra_headers: dict[str, str] | None = None,
+        default_extra_body: dict[str, Any] | None = None,
+        supports_stream_options: bool = True,
+        translate_max_completion_tokens: bool = False,
+    ) -> None:
+        super().__init__(client=client, timeout_seconds=timeout_seconds)
+        self.name = name
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.extra_headers = extra_headers or {}
+        self.default_extra_body = default_extra_body or {}
+        self.supports_stream_options = supports_stream_options
+        self.translate_max_completion_tokens = translate_max_completion_tokens
+
+    def _headers(self) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        headers.update(self.extra_headers)
+        return headers
+
+    def _build_body(self, model: str, payload: dict[str, Any], stream: bool) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": payload["messages"],
+            "stream": stream,
+        }
+
+        passthrough_keys = (
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "max_completion_tokens",
+            "stop",
+            "response_format",
+            "user",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+        )
+        for key in passthrough_keys:
+            val = payload.get(key)
+            if val is not None:
+                body[key] = val
+
+        if (
+            self.translate_max_completion_tokens
+            and "max_completion_tokens" in body
+            and "max_tokens" not in body
+        ):
+            body["max_tokens"] = body.pop("max_completion_tokens")
+
+        tools = payload.get("tools")
+        if tools:
+            body["tools"] = tools
+            if payload.get("tool_choice") is not None:
+                body["tool_choice"] = payload["tool_choice"]
+
+        if stream and self.supports_stream_options:
+            stream_opts = dict(payload.get("stream_options") or {})
+            stream_opts["include_usage"] = True
+            body["stream_options"] = stream_opts
+
+        for k, v in self.default_extra_body.items():
+            if k not in body and k not in payload:
+                body[k] = v
+
+        return body
+
+    async def chat_completion(
+        self,
+        model: str,
+        payload: dict[str, Any],
+    ) -> ProviderCompletionResult:
+        url = f"{self.base_url}/chat/completions"
+        body = self._build_body(model, payload, stream=False)
+        t0 = time.perf_counter()
+
+        try:
+            resp = await self.client.post(
+                url,
+                headers=self._headers(),
+                json=body,
+                timeout=self.timeout_seconds,
+            )
+        except httpx.TimeoutException as exc:
+            raise ProviderError(
+                provider=self.name,
+                message=f"Timeout calling {self.name}: {exc}",
+                status_code=504,
+                retryable=True,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                provider=self.name,
+                message=f"Network error calling {self.name}: {exc}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if resp.status_code != 200:
+            raise ProviderError(
+                provider=self.name,
+                message=_extract_error_message(resp),
+                status_code=resp.status_code,
+                retryable=is_retryable_status(resp.status_code),
+                raw_body=resp.text[:1000],
+            )
+
+        data = resp.json()
+        data.setdefault("id", f"chatcmpl-{uuid.uuid4().hex[:20]}")
+        data.setdefault("object", "chat.completion")
+        data.setdefault("created", int(time.time()))
+        data["model"] = data.get("model") or model
+
+        response_text = ""
+        tool_calls_count = 0
+        choices = data.get("choices") or []
+        for choice in choices:
+            msg = choice.get("message") or {}
+            if msg.get("tool_calls"):
+                msg["tool_calls"] = _normalize_tool_calls(msg["tool_calls"])
+                tool_calls_count += len(msg["tool_calls"])
+            content = msg.get("content")
+            if isinstance(content, str) and not response_text:
+                response_text = content
+
+        usage = data.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+
+        if prompt_tokens == 0 and completion_tokens == 0:
+            prompt_tokens = estimate_messages_tokens(payload["messages"])
+            completion_tokens = estimate_text_tokens(response_text)
+            total_tokens = prompt_tokens + completion_tokens
+            data["usage"] = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+            }
+
+        return ProviderCompletionResult(
+            provider=self.name,
+            model=model,
+            response_json=data,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            provider_latency_ms=round(elapsed_ms, 2),
+            tool_calls_count=tool_calls_count,
+            response_text=response_text,
+        )
+
+    async def chat_completion_stream(
+        self,
+        model: str,
+        payload: dict[str, Any],
+    ) -> ProviderStreamSession:
+        url = f"{self.base_url}/chat/completions"
+        body = self._build_body(model, payload, stream=True)
+        t0 = time.perf_counter()
+
+        async def _open_stream(req_body: dict[str, Any]) -> httpx.Response:
+            req = self.client.build_request(
+                "POST",
+                url,
+                headers=self._headers(),
+                json=req_body,
+                timeout=self.timeout_seconds,
+            )
+            return await self.client.send(req, stream=True)
+
+        try:
+            resp = await _open_stream(body)
+            # Defensive fallback if an OpenAI-compat provider rejects stream_options
+            if resp.status_code == 400 and "stream_options" in body:
+                await resp.aread()
+                if "stream_options" in resp.text.lower():
+                    await resp.aclose()
+                    body.pop("stream_options", None)
+                    resp = await _open_stream(body)
+        except httpx.TimeoutException as exc:
+            raise ProviderError(
+                provider=self.name,
+                message=f"Timeout opening stream to {self.name}: {exc}",
+                status_code=504,
+                retryable=True,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                provider=self.name,
+                message=f"Network error opening stream to {self.name}: {exc}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+
+        if resp.status_code != 200:
+            await resp.aread()
+            msg = _extract_error_message(resp)
+            raw = resp.text[:1000]
+            status_code = resp.status_code
+            await resp.aclose()
+            raise ProviderError(
+                provider=self.name,
+                message=msg,
+                status_code=status_code,
+                retryable=is_retryable_status(status_code),
+                raw_body=raw,
+            )
+
+        session = ProviderStreamSession(
+            provider=self.name,
+            model=model,
+            chunks=_empty_iter(),
+        )
+        seen_tool_indices: set[int] = set()
+        tool_id_by_index: dict[int, str] = {}
+        first_chunk_seen = False
+        saw_done = False
+
+        async def _stream_generator() -> AsyncIterator[str]:
+            nonlocal first_chunk_seen, saw_done
+            try:
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+
+                    if data_str == "[DONE]":
+                        saw_done = True
+                        yield "data: [DONE]\n\n"
+                        break
+
+                    if not first_chunk_seen:
+                        first_chunk_seen = True
+                        session.ttft_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    # Normalize tool call deltas & accumulate text/usage
+                    choices = chunk.get("choices") or []
+                    for choice in choices:
+                        delta = choice.get("delta") or {}
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            session.collected_text_parts.append(content)
+                        tc_deltas = delta.get("tool_calls")
+                        if isinstance(tc_deltas, list):
+                            for tc in tc_deltas:
+                                idx = int(tc.get("index", 0))
+                                if idx not in seen_tool_indices:
+                                    seen_tool_indices.add(idx)
+                                    session.tool_calls_count += 1
+                                    if not tc.get("id"):
+                                        tc["id"] = f"call_{uuid.uuid4().hex[:16]}"
+                                    tool_id_by_index[idx] = tc["id"]
+                                    tc.setdefault("type", "function")
+                                elif not tc.get("id") and idx in tool_id_by_index:
+                                    # Keep follow-up argument chunks clean
+                                    pass
+
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        p_tok = int(usage.get("prompt_tokens") or 0)
+                        c_tok = int(usage.get("completion_tokens") or 0)
+                        t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+                        if p_tok or c_tok or t_tok:
+                            session.prompt_tokens = p_tok
+                            session.completion_tokens = c_tok
+                            session.total_tokens = t_tok
+
+                    yield f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n"
+
+                if not saw_done:
+                    yield "data: [DONE]\n\n"
+            finally:
+                session.provider_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if session.prompt_tokens == 0 and session.completion_tokens == 0:
+                    session.prompt_tokens = estimate_messages_tokens(payload["messages"])
+                    session.completion_tokens = estimate_text_tokens(session.response_text)
+                    session.total_tokens = session.prompt_tokens + session.completion_tokens
+                session.completed = True
+                await resp.aclose()
+
+        session.chunks = _stream_generator()
+        return session
+
+
+async def _empty_iter() -> AsyncIterator[str]:
+    if False:  # pragma: no cover
+        yield ""

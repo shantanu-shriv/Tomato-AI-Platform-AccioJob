@@ -1,0 +1,52 @@
+[project]
+name = "tomato-ai-platform"
+version = "0.1.0"
+description = "Tomato Internal AI Platform: OpenAI-compatible gateway, control plane, async tracing, prompt registry, evals, and refund-resolution reference agent."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "tomato-shared",
+    "tomato-gateway",
+    "tomato-control-plane",
+    "tomato-trace-worker",
+    "tomato-eval-worker",
+    "tomato-refund-agent",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.28.0",
+    "ruff>=0.8.0",
+    "openai>=1.58.0",
+]
+
+[tool.uv.workspace]
+members = [
+    "packages/shared",
+    "services/gateway",
+    "services/control-plane",
+    "services/trace-worker",
+    "services/eval-worker",
+    "services/refund-agent",
+]
+
+[tool.uv.sources]
+tomato-shared = { workspace = true }
+tomato-gateway = { workspace = true }
+tomato-control-plane = { workspace = true }
+tomato-trace-worker = { workspace = true }
+tomato-eval-worker = { workspace = true }
+tomato-refund-agent = { workspace = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+ignore = ["B008"]

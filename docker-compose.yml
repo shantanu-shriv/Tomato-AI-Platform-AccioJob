@@ -1,0 +1,103 @@
+x-backend-common: &backend-common
+  build:
+    context: .
+    dockerfile: docker/backend.Dockerfile
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql+asyncpg://tomato:tomato@postgres:5432/tomato_ai
+    REDIS_URL: redis://redis:6379/0
+    GATEWAY_URL: http://gateway:8000
+    CONTROL_PLANE_URL: http://control-plane:8001
+    REFUND_AGENT_URL: http://refund-agent:8002
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: tomato
+      POSTGRES_DB: tomato_ai
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato_ai"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  control-plane:
+    <<: *backend-common
+    command: ["uvicorn", "tomato_control_plane.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  gateway:
+    <<: *backend-common
+    command: ["uvicorn", "tomato_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  trace-worker:
+    <<: *backend-common
+    command: ["python", "-m", "tomato_trace_worker.main"]
+
+  eval-worker:
+    <<: *backend-common
+    command: ["python", "-m", "tomato_eval_worker.main"]
+
+  refund-agent:
+    <<: *backend-common
+    command: ["uvicorn", "tomato_refund_agent.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    ports:
+      - "8002:8002"
+
+  edge:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/nginx/index.html:/usr/share/nginx/html/index.html:ro
+    depends_on:
+      - gateway
+      - control-plane
+      - refund-agent
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:

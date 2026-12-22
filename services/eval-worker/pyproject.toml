@@ -1,0 +1,18 @@
+[project]
+name = "tomato-eval-worker"
+version = "0.1.0"
+description = "Tomato AI Platform Background Eval Runner & Shadow Traffic Worker."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "tomato-shared",
+    "jinja2>=3.1.4",
+    "jsonschema>=4.23.0",
+    "fastembed>=0.4.2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tomato_eval_worker"]
