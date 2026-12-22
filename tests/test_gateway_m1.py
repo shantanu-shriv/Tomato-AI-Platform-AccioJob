@@ -279,6 +279,7 @@ async def test_live_multi_provider_chat_streaming_and_tools():
                 sdk = AsyncOpenAI(
                     api_key=api_key,
                     base_url="http://test/v1",
+                    max_retries=0,
                     http_client=AsyncClient(
                         transport=transport,
                         headers={"X-Tomato-Provider": provider},
@@ -288,7 +289,7 @@ async def test_live_multi_provider_chat_streaming_and_tools():
                     stream = await sdk.chat.completions.create(
                         model="auto",
                         messages=[{"role": "user", "content": "Count 1 2 3"}],
-                        max_tokens=128,
+                        max_tokens=512,
                         stream=True,
                     )
                     parts: list[str] = []

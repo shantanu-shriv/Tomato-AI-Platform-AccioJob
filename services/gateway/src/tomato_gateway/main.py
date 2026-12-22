@@ -6,6 +6,7 @@ from tomato_shared import close_db, close_redis, init_db
 
 from tomato_gateway.errors import GatewayError, openai_error_response
 from tomato_gateway.providers import close_http_client, get_provider_registry
+from tomato_gateway.resilience import get_circuit_breaker
 from tomato_gateway.routers import chat, eval_compat
 
 
@@ -48,8 +49,18 @@ app.include_router(eval_compat.router)
 @app.get("/health")
 async def health():
     registry = get_provider_registry()
+    providers = registry.provider_names()
+    snapshots = await get_circuit_breaker().get_all_snapshots(providers)
     return {
         "status": "ok",
         "service": "gateway",
-        "providers": registry.provider_names(),
+        "providers": providers,
+        "circuit_breakers": {
+            s.provider: {
+                "state": s.state,
+                "consecutive_failures": s.consecutive_failures,
+                "ewma_latency_ms": s.ewma_latency_ms,
+            }
+            for s in snapshots
+        },
     }

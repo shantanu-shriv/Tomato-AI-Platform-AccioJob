@@ -5,14 +5,21 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from tomato_shared.config import get_settings
-from tomato_shared.pricing import MODEL_CATALOG, calculate_cost_inr, rank_models_for_policy
+from tomato_shared.pricing import MODEL_CATALOG, calculate_cost_inr
 from tomato_shared.schemas import ChatCompletionRequest, KeyAuthContext
 
 from tomato_gateway.auth import authenticate_request
 from tomato_gateway.errors import GatewayError
-from tomato_gateway.providers import ProviderError, get_provider_registry
+from tomato_gateway.providers import get_provider_registry
+from tomato_gateway.resilience import (
+    ResilientDispatcher,
+    get_circuit_breaker,
+    parse_chaos_fail_providers,
+)
 
 router = APIRouter(prefix="/v1", tags=["openai-gateway"])
+
+VALID_POLICIES = {"cheapest", "fastest", "best_quality"}
 
 
 @router.get("/models")
@@ -52,86 +59,65 @@ async def chat_completions(
     request_id = f"req_{uuid.uuid4().hex[:16]}"
     settings = get_settings()
     registry = get_provider_registry()
-    enabled_providers = registry.provider_names()
+    cb = get_circuit_breaker()
+    dispatcher = ResilientDispatcher(registry=registry, circuit_breaker=cb)
 
-    if not enabled_providers:
-        raise GatewayError(
-            status_code=503,
-            message="No LLM providers are configured on the gateway.",
-            error_type="service_unavailable",
-            code="no_providers_configured",
-        )
-
-    # Optional explicit provider pin header (useful for debugging / targeted tests)
-    pinned_provider = (request.headers.get("x-tomato-provider") or "").strip().lower()
-    if pinned_provider:
-        if pinned_provider not in enabled_providers:
+    # Per-route policy override (defaults to team's policy)
+    header_policy = (request.headers.get("x-tomato-policy") or "").strip().lower()
+    if header_policy:
+        if header_policy not in VALID_POLICIES:
             raise GatewayError(
                 status_code=400,
-                message=f"Requested provider '{pinned_provider}' is not configured.",
+                message=f"Invalid X-Tomato-Policy '{header_policy}'. Must be one of {sorted(VALID_POLICIES)}.",
                 error_type="invalid_request_error",
-                code="unknown_provider",
+                code="invalid_routing_policy",
             )
-        candidates = rank_models_for_policy(
-            policy=auth_ctx.routing_policy,
-            enabled_providers=[pinned_provider],
-            requested_model=body.model,
-        )
+        effective_policy = header_policy
     else:
-        candidates = rank_models_for_policy(
-            policy=auth_ctx.routing_policy,
-            enabled_providers=enabled_providers,
-            requested_model=body.model,
-        )
+        effective_policy = auth_ctx.routing_policy
 
-    if not candidates:
-        raise GatewayError(
-            status_code=503,
-            message="No candidate models available for current routing policy.",
-            error_type="service_unavailable",
-            code="no_candidate_models",
-        )
-
+    pinned_provider = (request.headers.get("x-tomato-provider") or "").strip().lower() or None
+    chaos_fail_providers = parse_chaos_fail_providers(request.headers.get("x-tomato-chaos"))
     payload = body.model_dump(exclude_none=True)
-    target = candidates[0]
-    adapter = registry.get(target.provider)
-    if adapter is None:
-        raise GatewayError(
-            status_code=503,
-            message=f"Adapter for provider '{target.provider}' unavailable.",
-            error_type="service_unavailable",
-            code="adapter_unavailable",
+
+    if body.stream:
+        outcome = await dispatcher.dispatch_stream(
+            policy=effective_policy,
+            requested_model=body.model,
+            payload=payload,
+            chaos_fail_providers=chaos_fail_providers,
+            pinned_provider=pinned_provider,
+        )
+        stream_session = outcome.session
+        pre_stream_overhead_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
+        headers = {
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Tomato-Request-Id": request_id,
+            "X-Tomato-Provider": stream_session.provider,
+            "X-Tomato-Model": stream_session.model,
+            "X-Tomato-Policy": effective_policy,
+            "X-Tomato-Fallback-Used": "true" if outcome.fallback_used else "false",
+            "X-Tomato-Attempts": str(outcome.attempts),
+            "X-Tomato-Gateway-Overhead-Ms": str(pre_stream_overhead_ms),
+        }
+        if outcome.failed_providers:
+            headers["X-Tomato-Failed-Providers"] = ",".join(outcome.failed_providers)
+        return StreamingResponse(
+            stream_session.chunks,
+            media_type="text/event-stream",
+            headers=headers,
         )
 
-    try:
-        if body.stream:
-            stream_session = await adapter.chat_completion_stream(target.model_id, payload)
-            pre_stream_overhead_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
-            headers = {
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-                "X-Tomato-Request-Id": request_id,
-                "X-Tomato-Provider": stream_session.provider,
-                "X-Tomato-Model": stream_session.model,
-                "X-Tomato-Policy": auth_ctx.routing_policy,
-                "X-Tomato-Gateway-Overhead-Ms": str(pre_stream_overhead_ms),
-            }
-            return StreamingResponse(
-                stream_session.chunks,
-                media_type="text/event-stream",
-                headers=headers,
-            )
-
-        result = await adapter.chat_completion(target.model_id, payload)
-    except ProviderError as exc:
-        raise GatewayError(
-            status_code=exc.status_code if 400 <= exc.status_code < 600 else 502,
-            message=f"Upstream provider '{exc.provider}' error: {exc.message}",
-            error_type="upstream_provider_error",
-            code="provider_error",
-        ) from exc
-
+    outcome = await dispatcher.dispatch(
+        policy=effective_policy,
+        requested_model=body.model,
+        payload=payload,
+        chaos_fail_providers=chaos_fail_providers,
+        pinned_provider=pinned_provider,
+    )
+    result = outcome.result
     total_latency_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
     overhead_ms = round(max(0.0, total_latency_ms - result.provider_latency_ms), 2)
     cost_inr = calculate_cost_inr(
@@ -146,9 +132,13 @@ async def chat_completions(
         "X-Tomato-Request-Id": request_id,
         "X-Tomato-Provider": result.provider,
         "X-Tomato-Model": result.model,
-        "X-Tomato-Policy": auth_ctx.routing_policy,
+        "X-Tomato-Policy": effective_policy,
+        "X-Tomato-Fallback-Used": "true" if outcome.fallback_used else "false",
+        "X-Tomato-Attempts": str(outcome.attempts),
         "X-Tomato-Cost-INR": f"{cost_inr:.6f}",
         "X-Tomato-Latency-Ms": str(total_latency_ms),
         "X-Tomato-Gateway-Overhead-Ms": str(overhead_ms),
     }
+    if outcome.failed_providers:
+        headers["X-Tomato-Failed-Providers"] = ",".join(outcome.failed_providers)
     return JSONResponse(content=result.response_json, headers=headers)

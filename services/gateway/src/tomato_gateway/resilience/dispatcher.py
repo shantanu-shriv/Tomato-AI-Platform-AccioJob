@@ -1,0 +1,343 @@
+import asyncio
+import logging
+import random
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any
+
+from tomato_shared.config import get_settings
+from tomato_shared.pricing import ModelSpec, rank_models_for_policy
+
+from tomato_gateway.errors import GatewayError
+from tomato_gateway.providers import (
+    ProviderCompletionResult,
+    ProviderError,
+    ProviderRegistry,
+    ProviderStreamSession,
+)
+from tomato_gateway.resilience.circuit_breaker import CircuitBreakerManager
+
+logger = logging.getLogger("tomato.resilience.dispatcher")
+
+# Status codes that should trigger failover to another provider
+FAILOVER_STATUS_CODES = {401, 402, 403, 408, 429}
+
+
+def _should_failover(exc: ProviderError) -> bool:
+    return exc.retryable or exc.status_code in FAILOVER_STATUS_CODES or exc.status_code >= 500
+
+
+def _should_retry_same_provider(exc: ProviderError, has_fallback: bool) -> bool:
+    # Never retry 401/402/403 (auth/billing) on the same provider; fail over immediately.
+    if exc.status_code in (401, 402, 403):
+        return False
+    # If another healthy provider exists, skip waiting on 429 and fail over immediately;
+    # allow 1 fast retry on transient 5xx/timeout if no fallback or brief hiccup.
+    if has_fallback and exc.status_code == 429:
+        return False
+    return exc.retryable
+
+
+@dataclass
+class DispatchCompletionOutcome:
+    result: ProviderCompletionResult
+    fallback_used: bool = False
+    failed_providers: list[str] = field(default_factory=list)
+    attempts: int = 1
+
+
+@dataclass
+class DispatchStreamOutcome:
+    session: ProviderStreamSession
+    fallback_used: bool = False
+    failed_providers: list[str] = field(default_factory=list)
+    attempts: int = 1
+
+
+class ResilientDispatcher:
+    """
+    Policy-aware multi-provider router with retries, exponential backoff + jitter,
+    circuit breaking, streaming-safe failover, and per-request X-Tomato-Chaos support.
+    """
+
+    def __init__(
+        self,
+        registry: ProviderRegistry,
+        circuit_breaker: CircuitBreakerManager,
+        base_backoff_seconds: float = 0.15,
+    ) -> None:
+        self.registry = registry
+        self.circuit_breaker = circuit_breaker
+        self.base_backoff_seconds = base_backoff_seconds
+
+    async def _build_candidate_chain(
+        self,
+        policy: str,
+        requested_model: str,
+        pinned_provider: str | None = None,
+    ) -> list[ModelSpec]:
+        enabled_providers = self.registry.provider_names()
+        if not enabled_providers:
+            raise GatewayError(
+                status_code=503,
+                message="No LLM providers are configured on the gateway.",
+                error_type="service_unavailable",
+                code="no_providers_configured",
+            )
+
+        if pinned_provider:
+            if pinned_provider not in enabled_providers:
+                raise GatewayError(
+                    status_code=400,
+                    message=f"Requested provider '{pinned_provider}' is not configured.",
+                    error_type="invalid_request_error",
+                    code="unknown_provider",
+                )
+            target_providers = [pinned_provider]
+        else:
+            target_providers = enabled_providers
+
+        live_latencies = await self.circuit_breaker.get_live_latencies(target_providers)
+        ranked = rank_models_for_policy(
+            policy=policy,
+            enabled_providers=target_providers,
+            live_latencies_ms=live_latencies,
+            requested_model=requested_model,
+        )
+        if not ranked:
+            raise GatewayError(
+                status_code=503,
+                message="No candidate models available for current routing policy.",
+                error_type="service_unavailable",
+                code="no_candidate_models",
+            )
+
+        # Separate healthy/half-open providers from open-circuit providers
+        healthy: list[ModelSpec] = []
+        opened: list[tuple[float, ModelSpec]] = []
+        for spec in ranked:
+            snap = await self.circuit_breaker.get_snapshot(spec.provider)
+            if snap.state == "open":
+                opened.append((snap.opened_at or 0.0, spec))
+            else:
+                healthy.append(spec)
+
+        if healthy:
+            return healthy
+
+        # All providers have open circuits: probe the oldest-opened ones as graceful fallback
+        opened.sort(key=lambda item: item[0])
+        return [spec for _, spec in opened]
+
+    async def _sleep_backoff(self, retry_index: int) -> None:
+        delay = self.base_backoff_seconds * (2**retry_index) + random.uniform(0.0, 0.05)
+        await asyncio.sleep(delay)
+
+    async def dispatch(
+        self,
+        policy: str,
+        requested_model: str,
+        payload: dict[str, Any],
+        chaos_fail_providers: set[str] | None = None,
+        pinned_provider: str | None = None,
+    ) -> DispatchCompletionOutcome:
+        settings = get_settings()
+        chaos_set = chaos_fail_providers or set()
+        candidates = await self._build_candidate_chain(
+            policy=policy,
+            requested_model=requested_model,
+            pinned_provider=pinned_provider,
+        )
+
+        failed_providers: list[str] = []
+        last_error: ProviderError | None = None
+        total_attempts = 0
+
+        for idx, spec in enumerate(candidates):
+            has_fallback = idx < (len(candidates) - 1)
+
+            # Per-request chaos injection: fail immediately without poisoning shared circuit breaker
+            if spec.provider in chaos_set:
+                total_attempts += 1
+                failed_providers.append(spec.provider)
+                last_error = ProviderError(
+                    provider=spec.provider,
+                    message=f"Simulated chaos failure for provider '{spec.provider}'",
+                    status_code=503,
+                    retryable=True,
+                )
+                logger.info("Chaos hook failed provider '%s'; falling back", spec.provider)
+                continue
+
+            adapter = self.registry.get(spec.provider)
+            if adapter is None:
+                continue
+
+            max_retries = 1 if has_fallback else settings.provider_max_retries
+            for retry_i in range(max_retries + 1):
+                total_attempts += 1
+                try:
+                    result = await adapter.chat_completion(spec.model_id, payload)
+                    await self.circuit_breaker.record_success(
+                        spec.provider, latency_ms=result.provider_latency_ms
+                    )
+                    return DispatchCompletionOutcome(
+                        result=result,
+                        fallback_used=len(failed_providers) > 0,
+                        failed_providers=failed_providers,
+                        attempts=total_attempts,
+                    )
+                except ProviderError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Provider '%s' (%s) attempt %d failed [%d]: %s",
+                        spec.provider,
+                        spec.model_id,
+                        retry_i + 1,
+                        exc.status_code,
+                        exc.message[:200],
+                    )
+                    if retry_i < max_retries and _should_retry_same_provider(exc, has_fallback):
+                        await self._sleep_backoff(retry_i)
+                        continue
+
+                    # Record failure in circuit breaker for upstream faults (not 400 client errors)
+                    if _should_failover(exc):
+                        await self.circuit_breaker.record_failure(spec.provider)
+                        if spec.provider not in failed_providers:
+                            failed_providers.append(spec.provider)
+                        break
+
+                    # Non-failover 4xx client error: return immediately
+                    raise GatewayError(
+                        status_code=exc.status_code,
+                        message=f"Upstream provider '{exc.provider}' rejected request: {exc.message}",
+                        error_type="invalid_request_error",
+                        code="provider_rejected_request",
+                    ) from exc
+
+        status_code = (
+            last_error.status_code
+            if last_error is not None and 400 <= last_error.status_code < 600
+            else 503
+        )
+        detail = last_error.message if last_error is not None else "No healthy providers available."
+        raise GatewayError(
+            status_code=status_code,
+            message=f"All candidate providers failed ({', '.join(failed_providers)}): {detail}",
+            error_type="service_unavailable",
+            code="all_providers_failed",
+        )
+
+    async def dispatch_stream(
+        self,
+        policy: str,
+        requested_model: str,
+        payload: dict[str, Any],
+        chaos_fail_providers: set[str] | None = None,
+        pinned_provider: str | None = None,
+    ) -> DispatchStreamOutcome:
+        settings = get_settings()
+        chaos_set = chaos_fail_providers or set()
+        candidates = await self._build_candidate_chain(
+            policy=policy,
+            requested_model=requested_model,
+            pinned_provider=pinned_provider,
+        )
+
+        failed_providers: list[str] = []
+        last_error: ProviderError | None = None
+        total_attempts = 0
+
+        for idx, spec in enumerate(candidates):
+            has_fallback = idx < (len(candidates) - 1)
+
+            if spec.provider in chaos_set:
+                total_attempts += 1
+                failed_providers.append(spec.provider)
+                last_error = ProviderError(
+                    provider=spec.provider,
+                    message=f"Simulated chaos failure for provider '{spec.provider}'",
+                    status_code=503,
+                    retryable=True,
+                )
+                logger.info("Chaos hook failed streaming provider '%s'; falling back", spec.provider)
+                continue
+
+            adapter = self.registry.get(spec.provider)
+            if adapter is None:
+                continue
+
+            max_retries = 1 if has_fallback else settings.provider_max_retries
+            for retry_i in range(max_retries + 1):
+                total_attempts += 1
+                try:
+                    stream_session = await adapter.chat_completion_stream(spec.model_id, payload)
+                    # Wrap chunk generator to record CB success & latency once stream completes
+                    wrapped = self._wrap_stream_with_telemetry(stream_session)
+                    stream_session.chunks = wrapped
+                    return DispatchStreamOutcome(
+                        session=stream_session,
+                        fallback_used=len(failed_providers) > 0,
+                        failed_providers=failed_providers,
+                        attempts=total_attempts,
+                    )
+                except ProviderError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Streaming provider '%s' (%s) attempt %d failed [%d]: %s",
+                        spec.provider,
+                        spec.model_id,
+                        retry_i + 1,
+                        exc.status_code,
+                        exc.message[:200],
+                    )
+                    if retry_i < max_retries and _should_retry_same_provider(exc, has_fallback):
+                        await self._sleep_backoff(retry_i)
+                        continue
+
+                    if _should_failover(exc):
+                        await self.circuit_breaker.record_failure(spec.provider)
+                        if spec.provider not in failed_providers:
+                            failed_providers.append(spec.provider)
+                        break
+
+                    raise GatewayError(
+                        status_code=exc.status_code,
+                        message=f"Upstream provider '{exc.provider}' rejected stream: {exc.message}",
+                        error_type="invalid_request_error",
+                        code="provider_rejected_request",
+                    ) from exc
+
+        status_code = (
+            last_error.status_code
+            if last_error is not None and 400 <= last_error.status_code < 600
+            else 503
+        )
+        detail = last_error.message if last_error is not None else "No healthy providers available."
+        raise GatewayError(
+            status_code=status_code,
+            message=f"All candidate streaming providers failed ({', '.join(failed_providers)}): {detail}",
+            error_type="service_unavailable",
+            code="all_providers_failed",
+        )
+
+    def _wrap_stream_with_telemetry(
+        self,
+        stream_session: ProviderStreamSession,
+    ) -> AsyncIterator[str]:
+        inner = stream_session.chunks
+
+        async def _gen() -> AsyncIterator[str]:
+            try:
+                async for item in inner:
+                    yield item
+            finally:
+                if stream_session.completed:
+                    observed_ms = stream_session.ttft_ms or stream_session.provider_latency_ms
+                    await self.circuit_breaker.record_success(
+                        stream_session.provider,
+                        latency_ms=observed_ms,
+                    )
+
+        return _gen()
