@@ -247,6 +247,25 @@ async def get_team(team_id: str, session: AsyncSession = Depends(get_db_session)
     return await _team_view(team)
 
 
+@router.get("/teams/{team_id}/usage")
+async def get_team_usage(team_id: str, session: AsyncSession = Depends(get_db_session)):
+    result = await session.execute(select(Team).where(Team.id == team_id))
+    team = result.scalar_one_or_none()
+    if team is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    spent_inr, tokens_used = await _live_team_usage(team)
+    return {
+        "team_id": team.id,
+        "team_name": team.name,
+        "budget_inr": team.budget_inr,
+        "spent_inr": spent_inr,
+        "remaining_inr": round(max(0.0, team.budget_inr - spent_inr), 6),
+        "token_budget": team.token_budget,
+        "tokens_used": tokens_used,
+        "remaining_tokens": max(0, team.token_budget - tokens_used),
+    }
+
+
 @router.patch("/teams/{team_id}", response_model=TeamView)
 async def update_team(
     team_id: str,

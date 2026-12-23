@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from tomato_shared import close_db, close_redis, init_db
 
 from tomato_gateway.errors import GatewayError, openai_error_response
+from tomato_gateway.limits import flush_usage_background_tasks
 from tomato_gateway.providers import close_http_client, get_provider_registry
 from tomato_gateway.resilience import get_circuit_breaker
 from tomato_gateway.routers import chat, eval_compat
@@ -15,6 +16,7 @@ async def lifespan(_app: FastAPI):
     await init_db()
     get_provider_registry()
     yield
+    await flush_usage_background_tasks()
     await close_http_client()
     await close_redis()
     await close_db()

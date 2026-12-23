@@ -159,7 +159,8 @@ class ResilientDispatcher:
             # Per-request chaos injection: fail immediately without poisoning shared circuit breaker
             if spec.provider in chaos_set:
                 total_attempts += 1
-                failed_providers.append(spec.provider)
+                if spec.provider not in failed_providers:
+                    failed_providers.append(spec.provider)
                 last_error = ProviderError(
                     provider=spec.provider,
                     message=f"Simulated chaos failure for provider '{spec.provider}'",
@@ -254,7 +255,8 @@ class ResilientDispatcher:
 
             if spec.provider in chaos_set:
                 total_attempts += 1
-                failed_providers.append(spec.provider)
+                if spec.provider not in failed_providers:
+                    failed_providers.append(spec.provider)
                 last_error = ProviderError(
                     provider=spec.provider,
                     message=f"Simulated chaos failure for provider '{spec.provider}'",

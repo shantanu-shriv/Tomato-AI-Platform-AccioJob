@@ -110,7 +110,7 @@ MODEL_CATALOG: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         provider="openrouter",
-        model_id="nvidia/nemotron-3.5-lightning:free",
+        model_id="openrouter/free",
         input_usd_per_1m=0.08,
         output_usd_per_1m=0.15,
         quality_score=86,
@@ -222,11 +222,34 @@ def rank_models_for_policy(
             key=lambda s: (s.blended_usd_per_1m, -s.quality_score),
         )
 
+    # Secondary models per provider appended AFTER the primary cross-provider chain
+    # so cross-provider failover always happens first, while secondary models act as
+    # a safety net when another provider is chaos-failed or down.
+    primary_ids = {(s.provider, s.model_id) for s in ranked}
+    secondaries = [s for s in available if (s.provider, s.model_id) not in primary_ids]
+    ordered_secondaries = sorted(
+        secondaries,
+        key=lambda s: (
+            next(
+                (i for i, p in enumerate(ranked) if p.provider == s.provider),
+                len(ranked),
+            ),
+            s.blended_usd_per_1m,
+        ),
+    )
+    full_chain = [*ranked, *ordered_secondaries]
+
     # If caller specified a known model on an enabled provider, prioritize it first
     if requested_model and requested_model.lower() != "auto":
         exact = MODEL_BY_ID.get(requested_model)
         if exact and exact.provider in enabled_set:
-            fallbacks = [s for s in ranked if s.provider != exact.provider]
-            return [exact, *fallbacks]
+            other_providers = [s for s in ranked if s.provider != exact.provider]
+            same_provider_backup = [
+                s for s in available if s.provider == exact.provider and s.model_id != exact.model_id
+            ]
+            other_secondaries = [
+                s for s in ordered_secondaries if s.provider != exact.provider
+            ]
+            return [exact, *other_providers, *same_provider_backup, *other_secondaries]
 
-    return ranked
+    return full_chain

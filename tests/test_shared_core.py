@@ -49,9 +49,11 @@ def test_policy_ranking_and_unknown_model_routing():
     providers = ["groq", "gemini", "openai"]
 
     cheapest = rank_models_for_policy("cheapest", providers, requested_model="auto")
-    assert len(cheapest) == 3
+    assert len(cheapest) >= 3
     assert cheapest[0].provider == "groq"
     assert cheapest[0].model_id == "llama-3.1-8b-instant"
+    # First 3 entries must be distinct providers (cross-provider failover first)
+    assert len({m.provider for m in cheapest[:3]}) == 3
 
     best = rank_models_for_policy("best_quality", providers, requested_model="unknown-model-xyz")
     assert best[0].provider == "openai"
@@ -65,11 +67,11 @@ def test_policy_ranking_and_unknown_model_routing():
     )
     assert fastest[0].provider == "gemini"
 
-    # Explicit known model stays first, followed by distinct-provider fallbacks
+    # Explicit known model stays first, followed immediately by distinct-provider fallbacks
     explicit = rank_models_for_policy("cheapest", providers, requested_model="gpt-4o-mini")
     assert explicit[0].model_id == "gpt-4o-mini"
     assert explicit[0].provider == "openai"
-    assert all(m.provider != "openai" for m in explicit[1:])
+    assert all(m.provider != "openai" for m in explicit[1:3])
 
 
 def test_shared_schemas():
