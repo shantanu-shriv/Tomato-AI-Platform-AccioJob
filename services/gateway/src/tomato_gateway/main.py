@@ -1,9 +1,12 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from tomato_shared import close_db, close_redis, init_db
+from tomato_shared import close_db, close_redis, get_settings, init_db
+from tomato_shared.embeddings import warm_embedding_model
 
+from tomato_gateway.cache import flush_cache_background_tasks, get_cache_stats
 from tomato_gateway.errors import GatewayError, openai_error_response
 from tomato_gateway.limits import flush_usage_background_tasks
 from tomato_gateway.providers import close_http_client, get_provider_registry
@@ -15,7 +18,10 @@ from tomato_gateway.routers import chat, eval_compat
 async def lifespan(_app: FastAPI):
     await init_db()
     get_provider_registry()
+    if get_settings().semantic_cache_enabled:
+        await asyncio.to_thread(warm_embedding_model)
     yield
+    await flush_cache_background_tasks()
     await flush_usage_background_tasks()
     await close_http_client()
     await close_redis()
@@ -53,10 +59,12 @@ async def health():
     registry = get_provider_registry()
     providers = registry.provider_names()
     snapshots = await get_circuit_breaker().get_all_snapshots(providers)
+    cache_stats = await get_cache_stats()
     return {
         "status": "ok",
         "service": "gateway",
         "providers": providers,
+        "cache_stats": cache_stats,
         "circuit_breakers": {
             s.provider: {
                 "state": s.state,

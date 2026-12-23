@@ -170,6 +170,38 @@ class OpenAICompatAdapter(BaseProviderAdapter):
             ) from exc
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # Graceful fallback if an OpenAI-compat provider doesn't natively support response_format
+        if resp.status_code == 400 and "response_format" in body:
+            err_lower = resp.text.lower()
+            if any(k in err_lower for k in ("response_format", "json_schema", "structured")):
+                rf = body.pop("response_format")
+                schema_hint = json.dumps(rf, ensure_ascii=False)
+                body["messages"] = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Respond ONLY with raw valid JSON matching this format specification "
+                            f"(no markdown fences): {schema_hint}"
+                        ),
+                    },
+                    *body["messages"],
+                ]
+                try:
+                    resp = await self.client.post(
+                        url,
+                        headers=self._headers(),
+                        json=body,
+                        timeout=self.timeout_seconds,
+                    )
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                except httpx.HTTPError as exc:
+                    raise ProviderError(
+                        provider=self.name,
+                        message=f"Network error calling {self.name}: {exc}",
+                        status_code=502,
+                        retryable=True,
+                    ) from exc
+
         if resp.status_code != 200:
             raise ProviderError(
                 provider=self.name,

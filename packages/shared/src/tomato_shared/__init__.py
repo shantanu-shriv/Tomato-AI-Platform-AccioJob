@@ -6,6 +6,7 @@ from tomato_shared.database import (
     get_session_factory,
     init_db,
 )
+from tomato_shared.pii import redact_messages, redact_pii_in_obj, redact_pii_text
 from tomato_shared.pricing import (
     MODEL_CATALOG,
     ModelSpec,
@@ -30,4 +31,7 @@ __all__ = [
     "get_settings",
     "init_db",
     "rank_models_for_policy",
+    "redact_messages",
+    "redact_pii_in_obj",
+    "redact_pii_text",
 ]
