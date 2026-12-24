@@ -103,18 +103,18 @@ MODEL_CATALOG: tuple[ModelSpec, ...] = (
     ModelSpec(
         provider="openrouter",
         model_id="liquid/lfm-3-1.7b:free",
-        input_usd_per_1m=0.05,
-        output_usd_per_1m=0.10,
+        input_usd_per_1m=0.10,
+        output_usd_per_1m=0.35,
         quality_score=79,
-        baseline_latency_ms=340.0,
+        baseline_latency_ms=380.0,
     ),
     ModelSpec(
         provider="openrouter",
         model_id="openrouter/free",
-        input_usd_per_1m=0.08,
-        output_usd_per_1m=0.15,
+        input_usd_per_1m=0.12,
+        output_usd_per_1m=0.40,
         quality_score=86,
-        baseline_latency_ms=420.0,
+        baseline_latency_ms=440.0,
     ),
     # --- Mock (for local CI & G2 overhead benchmark) ---
     ModelSpec(

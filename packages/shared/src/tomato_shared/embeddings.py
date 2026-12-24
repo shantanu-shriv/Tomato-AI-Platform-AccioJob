@@ -2,7 +2,6 @@ import asyncio
 import logging
 import math
 import threading
-from functools import lru_cache
 
 from tomato_shared.config import get_settings
 
@@ -26,11 +25,21 @@ def _get_model():
     return _embedding_model
 
 
-@lru_cache(maxsize=2048)
+_LRU_CACHE: dict[str, tuple[float, ...]] = {}
+_LRU_MAX = 2048
+
+
 def _embed_sync_cached(normalized_text: str) -> tuple[float, ...]:
+    cached = _LRU_CACHE.get(normalized_text)
+    if cached is not None:
+        return cached
     model = _get_model()
     vec = next(model.embed([normalized_text]))
-    return tuple(float(x) for x in vec.tolist())
+    tup = tuple(float(x) for x in vec.tolist())
+    if len(_LRU_CACHE) >= _LRU_MAX:
+        _LRU_CACHE.pop(next(iter(_LRU_CACHE)))
+    _LRU_CACHE[normalized_text] = tup
+    return tup
 
 
 def embed_text_sync(text: str) -> list[float]:
@@ -42,7 +51,13 @@ def embed_text_sync(text: str) -> list[float]:
 
 async def embed_text(text: str) -> list[float]:
     """Compute a 384-dim unit-normalized embedding without blocking the event loop."""
-    return await asyncio.to_thread(embed_text_sync, text)
+    normalized = " ".join((text or "").strip().split())
+    if not normalized:
+        return [0.0] * 384
+    cached = _LRU_CACHE.get(normalized)
+    if cached is not None:
+        return list(cached)
+    return list(await asyncio.to_thread(_embed_sync_cached, normalized))
 
 
 def warm_embedding_model() -> None:

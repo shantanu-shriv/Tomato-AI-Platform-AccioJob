@@ -6,9 +6,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy.ext.asyncio import AsyncSession
 from tomato_shared.config import get_settings
-from tomato_shared.database import get_db_session
+from tomato_shared.database import get_session_factory
 from tomato_shared.models import utcnow
 from tomato_shared.pii import redact_messages
 from tomato_shared.pricing import MODEL_CATALOG, calculate_cost_inr
@@ -90,7 +89,6 @@ async def chat_completions(
     body: ChatCompletionRequest,
     request: Request,
     auth_ctx: KeyAuthContext = Depends(authenticate_request),
-    session: AsyncSession = Depends(get_db_session),
 ):
     req_start = time.perf_counter()
     request_id = f"req_{uuid.uuid4().hex[:16]}"
@@ -111,12 +109,13 @@ async def chat_completions(
 
     # M6: Live zero-deploy Prompt Registry resolution when X-Tomato-Prompt is supplied
     if prompt_name:
-        resolved_prompt = await resolve_prompt(
-            name=prompt_name,
-            redis=get_redis(),
-            session=session,
-            version=requested_prompt_version,
-        )
+        async with get_session_factory()() as prompt_session:
+            resolved_prompt = await resolve_prompt(
+                name=prompt_name,
+                redis=get_redis(),
+                session=prompt_session,
+                version=requested_prompt_version,
+            )
         if resolved_prompt is None:
             raise GatewayError(
                 status_code=404,

@@ -228,6 +228,9 @@ async def test_semantic_cache_paraphrase_isolation_streaming_threshold_ttl_and_m
 
             # 6. TTL expiration -> expire Team A's entries in DB, exact prompt must now MISS
             await flush_cache_background_tasks()
+            from tomato_gateway.cache.semantic import invalidate_l1_cache
+
+            invalidate_l1_cache(team_a)
             async with get_session_factory()() as session:
                 await session.execute(
                     update(SemanticCacheEntry)

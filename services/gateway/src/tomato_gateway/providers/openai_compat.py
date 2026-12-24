@@ -272,6 +272,9 @@ class OpenAICompatAdapter(BaseProviderAdapter):
                             _remember_gemini_extra(str(tc.get("id") or ""), tc["extra_content"])
                 tool_calls_count += len(msg["tool_calls"])
             content = msg.get("content")
+            if not content and not msg.get("tool_calls") and isinstance(msg.get("reasoning"), str):
+                content = msg["reasoning"].strip()
+                msg["content"] = content
             if isinstance(content, str) and not response_text:
                 response_text = content
 

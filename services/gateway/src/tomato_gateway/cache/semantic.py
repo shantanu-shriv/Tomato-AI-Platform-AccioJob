@@ -21,6 +21,14 @@ from tomato_shared.schemas import KeyAuthContext
 logger = logging.getLogger("tomato.cache.semantic")
 
 _cache_bg_tasks: set[asyncio.Task] = set()
+# Short-TTL L1 exact-key mirror (team_id, model_bucket, prompt_hash) -> (mono_exp, entry_id, response_json)
+_L1_EXACT_CACHE: dict[tuple[str, str, str], tuple[float, str, dict[str, Any]]] = {}
+_L1_EXACT_MAX = 1024
+_L1_EXACT_TTL_CAP = 5.0
+
+
+def _prompt_hash(prompt_text: str) -> str:
+    return hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:24]
 
 
 @dataclass
@@ -103,6 +111,15 @@ async def _record_cache_stat(team_id: str, hit: bool) -> None:
         logger.debug("Redis cache stat update skipped: %s", exc)
 
 
+def _schedule_cache_stat(team_id: str, hit: bool) -> None:
+    try:
+        task = asyncio.create_task(_record_cache_stat(team_id, hit=hit))
+    except RuntimeError:
+        return
+    _cache_bg_tasks.add(task)
+    task.add_done_callback(_cache_bg_tasks.discard)
+
+
 async def _increment_hit_count_db(entry_id: str) -> None:
     try:
         async with get_session_factory()() as session:
@@ -131,6 +148,23 @@ async def lookup_semantic_cache(
     strictly isolated to `team_id` and `model_bucket`.
     Returns (hit_or_none, query_embedding) so misses can reuse the embedding on write.
     """
+    p_hash = _prompt_hash(prompt_text)
+    l1_key = (team_id, model_bucket, p_hash)
+    l1_entry = _L1_EXACT_CACHE.get(l1_key)
+    if l1_entry is not None:
+        exp_mono, entry_id, resp_json = l1_entry
+        if time.monotonic() < exp_mono:
+            _schedule_cache_stat(team_id, hit=True)
+            return (
+                SemanticCacheHit(
+                    entry_id=entry_id,
+                    response_json=dict(resp_json),
+                    similarity=1.0,
+                ),
+                [],
+            )
+        _L1_EXACT_CACHE.pop(l1_key, None)
+
     query_vec = await embed_text(prompt_text)
     vec_literal = _format_vector_literal(query_vec)
 
@@ -161,10 +195,18 @@ async def lookup_semantic_cache(
         return None, query_vec
 
     if row is not None and float(row.similarity) >= threshold:
-        await _record_cache_stat(team_id, hit=True)
+        _schedule_cache_stat(team_id, hit=True)
         task = asyncio.create_task(_increment_hit_count_db(row.id))
         _cache_bg_tasks.add(task)
         task.add_done_callback(_cache_bg_tasks.discard)
+        if float(row.similarity) >= 0.999:
+            if len(_L1_EXACT_CACHE) >= _L1_EXACT_MAX:
+                _L1_EXACT_CACHE.pop(next(iter(_L1_EXACT_CACHE)))
+            _L1_EXACT_CACHE[l1_key] = (
+                time.monotonic() + _L1_EXACT_TTL_CAP,
+                row.id,
+                dict(row.response_json),
+            )
         return (
             SemanticCacheHit(
                 entry_id=row.id,
@@ -174,7 +216,7 @@ async def lookup_semantic_cache(
             query_vec,
         )
 
-    await _record_cache_stat(team_id, hit=False)
+    _schedule_cache_stat(team_id, hit=False)
     return None, query_vec
 
 
@@ -202,6 +244,14 @@ async def _write_cache_entry_db(
         logger.warning("Background semantic cache write failed: %s", exc)
 
 
+def invalidate_l1_cache(team_id: str | None = None) -> None:
+    if team_id is None:
+        _L1_EXACT_CACHE.clear()
+        return
+    for k in [key for key in _L1_EXACT_CACHE if key[0] == team_id]:
+        _L1_EXACT_CACHE.pop(k, None)
+
+
 def schedule_cache_store(
     team_id: str,
     model_bucket: str,
@@ -211,6 +261,14 @@ def schedule_cache_store(
     ttl_seconds: int,
 ) -> None:
     """Persist a semantic cache entry asynchronously so cache misses pay zero DB write latency."""
+    l1_key = (team_id, model_bucket, _prompt_hash(prompt_text))
+    if len(_L1_EXACT_CACHE) >= _L1_EXACT_MAX:
+        _L1_EXACT_CACHE.pop(next(iter(_L1_EXACT_CACHE)))
+    _L1_EXACT_CACHE[l1_key] = (
+        time.monotonic() + min(_L1_EXACT_TTL_CAP, max(1.0, float(ttl_seconds))),
+        "l1",
+        dict(response_json),
+    )
     task = asyncio.create_task(
         _write_cache_entry_db(
             team_id=team_id,
@@ -312,6 +370,8 @@ async def get_cache_stats(team_id: str | None = None) -> dict[str, Any]:
 
 
 async def clear_team_cache(team_id: str) -> int:
+    for k in [key for key in _L1_EXACT_CACHE if key[0] == team_id]:
+        _L1_EXACT_CACHE.pop(k, None)
     async with get_session_factory()() as session:
         res = await session.execute(
             delete(SemanticCacheEntry).where(SemanticCacheEntry.team_id == team_id)

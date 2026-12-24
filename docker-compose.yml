@@ -62,7 +62,7 @@ services:
 
   gateway:
     <<: *backend-common
-    command: ["uvicorn", "tomato_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["uvicorn", "tomato_gateway.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
     ports:
       - "8000:8000"
     healthcheck:
