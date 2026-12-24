@@ -1,10 +1,49 @@
 import json
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+
+# Bounded cache mapping tool_call_id -> Gemini extra_content (thought_signature)
+# so standard OpenAI clients that strip non-standard fields work seamlessly in multi-turn tool loops.
+_GEMINI_TOOL_EXTRA_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_GEMINI_CACHE_MAX = 2048
+
+
+def _remember_gemini_extra(tc_id: str, extra: dict[str, Any]) -> None:
+    if not tc_id or not extra:
+        return
+    _GEMINI_TOOL_EXTRA_CACHE[tc_id] = extra
+    _GEMINI_TOOL_EXTRA_CACHE.move_to_end(tc_id)
+    while len(_GEMINI_TOOL_EXTRA_CACHE) > _GEMINI_CACHE_MAX:
+        _GEMINI_TOOL_EXTRA_CACHE.popitem(last=False)
+
+
+def _reattach_gemini_thought_signatures(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    patched: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+            m_copy = dict(msg)
+            new_tcs: list[dict[str, Any]] = []
+            for tc in msg["tool_calls"]:
+                tc_copy = dict(tc)
+                if not tc_copy.get("extra_content"):
+                    cached = _GEMINI_TOOL_EXTRA_CACHE.get(str(tc_copy.get("id") or ""))
+                    if cached:
+                        tc_copy["extra_content"] = cached
+                    else:
+                        tc_copy["extra_content"] = {
+                            "google": {"thought_signature": "skip_thought_signature_validator"}
+                        }
+                new_tcs.append(tc_copy)
+            m_copy["tool_calls"] = new_tcs
+            patched.append(m_copy)
+        else:
+            patched.append(msg)
+    return patched
 
 from tomato_gateway.providers.base import (
     BaseProviderAdapter,
@@ -91,9 +130,12 @@ class OpenAICompatAdapter(BaseProviderAdapter):
         return headers
 
     def _build_body(self, model: str, payload: dict[str, Any], stream: bool) -> dict[str, Any]:
+        messages = payload["messages"]
+        if self.name == "gemini":
+            messages = _reattach_gemini_thought_signatures(messages)
         body: dict[str, Any] = {
             "model": model,
-            "messages": payload["messages"],
+            "messages": messages,
             "stream": stream,
         }
 
@@ -224,6 +266,10 @@ class OpenAICompatAdapter(BaseProviderAdapter):
             msg = choice.get("message") or {}
             if msg.get("tool_calls"):
                 msg["tool_calls"] = _normalize_tool_calls(msg["tool_calls"])
+                if self.name == "gemini":
+                    for tc in msg["tool_calls"]:
+                        if isinstance(tc.get("extra_content"), dict):
+                            _remember_gemini_extra(str(tc.get("id") or ""), tc["extra_content"])
                 tool_calls_count += len(msg["tool_calls"])
             content = msg.get("content")
             if isinstance(content, str) and not response_text:

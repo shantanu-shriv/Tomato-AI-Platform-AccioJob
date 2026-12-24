@@ -1,3 +1,4 @@
+import json
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -5,10 +6,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 from tomato_shared.config import get_settings
+from tomato_shared.database import get_db_session
 from tomato_shared.models import utcnow
 from tomato_shared.pii import redact_messages
 from tomato_shared.pricing import MODEL_CATALOG, calculate_cost_inr
+from tomato_shared.prompts import render_prompt_template, resolve_prompt
+from tomato_shared.redis_client import get_redis
 from tomato_shared.schemas import ChatCompletionRequest, KeyAuthContext, TraceEvent
 
 from tomato_gateway.auth import authenticate_request
@@ -84,6 +89,7 @@ async def chat_completions(
     body: ChatCompletionRequest,
     request: Request,
     auth_ctx: KeyAuthContext = Depends(authenticate_request),
+    session: AsyncSession = Depends(get_db_session),
 ):
     req_start = time.perf_counter()
     request_id = f"req_{uuid.uuid4().hex[:16]}"
@@ -91,10 +97,50 @@ async def chat_completions(
     trace_id = incoming_trace_id[:64] if incoming_trace_id else f"tr_{uuid.uuid4().hex[:16]}"
     prompt_name = (request.headers.get("x-tomato-prompt") or "").strip() or None
     prompt_version_hdr = (request.headers.get("x-tomato-prompt-version") or "").strip()
-    prompt_version = int(prompt_version_hdr) if prompt_version_hdr.isdigit() else None
+    requested_prompt_version = int(prompt_version_hdr) if prompt_version_hdr.isdigit() else None
+    prompt_version: int | None = requested_prompt_version
     settings = get_settings()
 
     payload = body.model_dump(exclude_none=True)
+
+    # M6: Live zero-deploy Prompt Registry resolution when X-Tomato-Prompt is supplied
+    if prompt_name:
+        resolved_prompt = await resolve_prompt(
+            name=prompt_name,
+            redis=get_redis(),
+            session=session,
+            version=requested_prompt_version,
+        )
+        if resolved_prompt is None:
+            raise GatewayError(
+                status_code=404,
+                message=f"Prompt '{prompt_name}' (version={requested_prompt_version or 'live'}) not found.",
+                error_type="invalid_request_error",
+                code="prompt_not_found",
+                headers={"X-Tomato-Trace-Id": trace_id, "X-Tomato-Request-Id": request_id},
+            )
+        prompt_version = resolved_prompt.version
+        raw_vars_hdr = (request.headers.get("x-tomato-prompt-vars") or "").strip()
+        prompt_vars: dict[str, Any] = {}
+        if raw_vars_hdr:
+            try:
+                parsed_vars = json.loads(raw_vars_hdr)
+                if isinstance(parsed_vars, dict):
+                    prompt_vars = parsed_vars
+            except json.JSONDecodeError as exc:
+                raise GatewayError(
+                    status_code=400,
+                    message=f"Invalid JSON in X-Tomato-Prompt-Vars header: {exc.msg}",
+                    error_type="invalid_request_error",
+                    code="invalid_prompt_vars",
+                    headers={"X-Tomato-Trace-Id": trace_id, "X-Tomato-Request-Id": request_id},
+                ) from exc
+        rendered_system = render_prompt_template(resolved_prompt.template, prompt_vars)
+        payload["messages"] = [
+            {"role": "system", "content": rendered_system},
+            *payload["messages"],
+        ]
+
     raw_preview = extract_request_preview(payload.get("messages") or [])
 
     # Resolve routing policy early so error traces record it accurately
@@ -221,6 +267,8 @@ async def chat_completions(
                 pinned_provider=pinned_provider,
                 response_format=body.response_format,
             )
+            if prompt_name and prompt_version is not None:
+                cache_model_bucket = f"{cache_model_bucket}:p:{prompt_name}@{prompt_version}"[:128]
             cache_hit, cache_embedding = await lookup_semantic_cache(
                 team_id=auth_ctx.team_id,
                 model_bucket=cache_model_bucket,
@@ -280,6 +328,10 @@ async def chat_completions(
                 }
                 if pii_types:
                     hit_headers["X-Tomato-PII-Redacted"] = ",".join(pii_types)
+                if prompt_name:
+                    hit_headers["X-Tomato-Prompt-Name"] = prompt_name
+                    if prompt_version is not None:
+                        hit_headers["X-Tomato-Prompt-Version"] = str(prompt_version)
 
                 if body.stream:
                     hit_headers.update(
@@ -451,6 +503,10 @@ async def chat_completions(
         }
         if pii_types:
             headers["X-Tomato-PII-Redacted"] = ",".join(pii_types)
+        if prompt_name:
+            headers["X-Tomato-Prompt-Name"] = prompt_name
+            if prompt_version is not None:
+                headers["X-Tomato-Prompt-Version"] = str(prompt_version)
         if outcome.failed_providers:
             headers["X-Tomato-Failed-Providers"] = ",".join(outcome.failed_providers)
         return StreamingResponse(
@@ -719,6 +775,10 @@ async def chat_completions(
     }
     if pii_types:
         headers["X-Tomato-PII-Redacted"] = ",".join(pii_types)
+    if prompt_name:
+        headers["X-Tomato-Prompt-Name"] = prompt_name
+        if prompt_version is not None:
+            headers["X-Tomato-Prompt-Version"] = str(prompt_version)
     if schema_valid is not None:
         headers["X-Tomato-Schema-Valid"] = "true" if schema_valid else "false"
         headers["X-Tomato-Repair-Retry"] = "true" if repair_retry_used else "false"
