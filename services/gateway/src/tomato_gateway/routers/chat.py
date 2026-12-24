@@ -39,6 +39,7 @@ from tomato_gateway.resilience import (
     get_circuit_breaker,
     parse_chaos_fail_providers,
 )
+from tomato_gateway.shadow import publish_shadow_async
 from tomato_gateway.tracing import (
     extract_request_preview,
     make_safe_preview,
@@ -95,6 +96,11 @@ async def chat_completions(
     request_id = f"req_{uuid.uuid4().hex[:16]}"
     incoming_trace_id = (request.headers.get("x-tomato-trace-id") or "").strip()
     trace_id = incoming_trace_id[:64] if incoming_trace_id else f"tr_{uuid.uuid4().hex[:16]}"
+    is_shadow_req = (request.headers.get("x-tomato-shadow") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     prompt_name = (request.headers.get("x-tomato-prompt") or "").strip() or None
     prompt_version_hdr = (request.headers.get("x-tomato-prompt-version") or "").strip()
     requested_prompt_version = int(prompt_version_hdr) if prompt_version_hdr.isdigit() else None
@@ -440,11 +446,29 @@ async def chat_completions(
                         pii_redacted_types=pii_types,
                         prompt_name=prompt_name,
                         prompt_version=prompt_version,
+                        is_shadow=is_shadow_req,
                         request_preview=safe_req_preview,
                         response_preview=make_safe_preview(stream_session.response_text),
                         tool_calls_count=stream_session.tool_calls_count,
                     )
                 )
+                if stream_session.completed and stream_session.response_text.strip():
+                    publish_shadow_async(
+                        auth_ctx=auth_ctx,
+                        trace_id=trace_id,
+                        primary_provider=stream_session.provider,
+                        primary_model=stream_session.model,
+                        primary_latency_ms=stream_session.provider_latency_ms,
+                        primary_cost_inr=cost_inr,
+                        primary_response_text=stream_session.response_text,
+                        primary_status_code=200,
+                        redacted_messages=payload["messages"],
+                        is_shadow_request=is_shadow_req,
+                        has_tools=bool(payload.get("tools")) or stream_session.tool_calls_count > 0,
+                        temperature=body.temperature,
+                        max_tokens=body.max_tokens,
+                        response_format=body.response_format,
+                    )
                 if (
                     cache_status == "MISS"
                     and cache_embedding is not None
@@ -748,10 +772,29 @@ async def chat_completions(
             repair_succeeded=repair_succeeded,
             prompt_name=prompt_name,
             prompt_version=prompt_version,
+            is_shadow=is_shadow_req,
             request_preview=safe_req_preview,
             response_preview=make_safe_preview(result.response_text),
             tool_calls_count=result.tool_calls_count,
         )
+    )
+
+    # G3: Non-blocking shadow traffic sampling (zero added latency)
+    shadow_sampled = publish_shadow_async(
+        auth_ctx=auth_ctx,
+        trace_id=trace_id,
+        primary_provider=result.provider,
+        primary_model=result.model,
+        primary_latency_ms=acc_provider_latency_ms,
+        primary_cost_inr=acc_cost_inr,
+        primary_response_text=result.response_text,
+        primary_status_code=200,
+        redacted_messages=payload["messages"],
+        is_shadow_request=is_shadow_req,
+        has_tools=bool(payload.get("tools")) or result.tool_calls_count > 0,
+        temperature=body.temperature,
+        max_tokens=body.max_tokens,
+        response_format=body.response_format,
     )
 
     headers = {
@@ -786,4 +829,6 @@ async def chat_completions(
             headers["X-Tomato-Repair-Succeeded"] = "true" if repair_succeeded else "false"
     if failed_providers:
         headers["X-Tomato-Failed-Providers"] = ",".join(failed_providers)
+    if shadow_sampled:
+        headers["X-Tomato-Shadow-Sampled"] = "true"
     return JSONResponse(content=result.response_json, headers=headers)

@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tomato AI Platform — Control Plane & Observability</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <script>
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            colors: {
+              tomato: {
+                500: "#ef4444",
+                600: "#dc2626",
+                700: "#b91c1c",
+              },
+            },
+          },
+        },
+      };
+    </script>
+    <style>
+      body {
+        background: #0b1120;
+        color: #e2e8f0;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+      }
+      .glass-card {
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(51, 65, 85, 0.7);
+      }
+      .nav-btn.active {
+        background: rgba(239, 68, 68, 0.16);
+        color: #fca5a5;
+        border-color: rgba(239, 68, 68, 0.45);
+      }
+      ::-webkit-scrollbar {
+        width: 8px;
+        height: 8px;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: #334155;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body class="min-h-screen flex flex-col">
+    <!-- Top Header -->
+    <header class="border-b border-slate-800 bg-slate-950/90 backdrop-blur sticky top-0 z-30">
+      <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <div class="flex items-center gap-3">
+          <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-red-500 to-rose-700 flex items-center justify-center font-bold text-white shadow-lg shadow-red-900/40">
+            T
+          </div>
+          <div>
+            <h1 class="text-base font-semibold text-white leading-tight">Tomato AI Platform</h1>
+            <p class="text-xs text-slate-400">Gateway · Control Plane · Prompt Registry · Evals · Observability</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-3">
+          <span id="health-pill" class="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            Checking...
+          </span>
+          <button
+            onclick="refreshActiveTab()"
+            class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition"
+          >
+            Refresh
+          </button>
+        </div>
+      </div>
+      <!-- Navigation Tabs -->
+      <div class="max-w-7xl mx-auto px-4 sm:px-6 pb-2.5 flex gap-2 overflow-x-auto">
+        <button data-tab="overview" onclick="switchTab('overview')" class="nav-btn active text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          Overview
+        </button>
+        <button data-tab="teams" onclick="switchTab('teams')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          Teams &amp; Keys
+        </button>
+        <button data-tab="prompts" onclick="switchTab('prompts')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          Prompt Registry
+        </button>
+        <button data-tab="evals" onclick="switchTab('evals')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          Evals Lab
+        </button>
+        <button data-tab="shadow" onclick="switchTab('shadow')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          Shadow Traffic
+        </button>
+        <button data-tab="traces" onclick="switchTab('traces')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          Traces Explorer
+        </button>
+        <button data-tab="agent" onclick="switchTab('agent')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          Refund Agent Playground
+        </button>
+      </div>
+    </header>
+
+    <!-- Toast Banner -->
+    <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-md"></div>
+
+    <!-- Main Content -->
+    <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+      <!-- TAB 1: OVERVIEW -->
+      <section id="tab-overview" class="space-y-6">
+        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4" id="kpi-grid"></div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div class="glass-card rounded-xl p-5 lg:col-span-2">
+            <div class="flex items-center justify-between mb-4">
+              <h2 class="text-sm font-semibold text-white">Spend by Team (₹ INR)</h2>
+              <span class="text-xs text-slate-400">Last 24 hours</span>
+            </div>
+            <div class="h-60"><canvas id="spendChart"></canvas></div>
+          </div>
+          <div class="glass-card rounded-xl p-5">
+            <h2 class="text-sm font-semibold text-white mb-4">Provider Health &amp; Circuit Breakers</h2>
+            <div id="provider-health-list" class="space-y-3"></div>
+          </div>
+        </div>
+
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-sm font-semibold text-white mb-4">Team Usage, Latency &amp; Error Rate</h2>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th class="py-2 pr-4">Team</th>
+                  <th class="py-2 px-3">Requests</th>
+                  <th class="py-2 px-3">Error Rate</th>
+                  <th class="py-2 px-3">Cache Hit</th>
+                  <th class="py-2 px-3">p50 / p95 (ms)</th>
+                  <th class="py-2 px-3">Tokens</th>
+                  <th class="py-2 pl-3 text-right">Spend (₹)</th>
+                </tr>
+              </thead>
+              <tbody id="team-spend-tbody" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: TEAMS & KEYS -->
+      <section id="tab-teams" class="hidden space-y-6">
+        <div id="new-key-banner" class="hidden p-4 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-between gap-4">
+          <div class="text-xs">
+            <p class="font-semibold text-emerald-300">New API Key Issued (copy now — shown once)</p>
+            <code id="new-key-value" class="mt-1 block text-sm font-mono text-white select-all"></code>
+          </div>
+          <button onclick="document.getElementById('new-key-banner').classList.add('hidden')" class="text-xs px-2.5 py-1 rounded bg-slate-800 text-slate-300">Dismiss</button>
+        </div>
+
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-sm font-semibold text-white mb-4">Create Product Team &amp; Policy</h2>
+          <form id="create-team-form" onsubmit="handleCreateTeam(event)" class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+            <input name="name" required placeholder="Team name (e.g. checkout-ai)" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            <select name="routing_policy" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white">
+              <option value="cheapest">Policy: Cheapest</option>
+              <option value="fastest">Policy: Fastest</option>
+              <option value="best_quality">Policy: Best Quality</option>
+            </select>
+            <input name="budget_inr" type="number" step="0.01" value="500" placeholder="Budget (₹)" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            <input name="default_key_rpm" type="number" value="60" placeholder="Key RPM limit" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            <input name="blocked_topics" placeholder="Blocked topics (comma-sep, e.g. politics,competitor)" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white md:col-span-2" />
+            <input name="cache_similarity_threshold" type="number" step="0.01" min="0.5" max="1" value="0.92" placeholder="Cache threshold (0.92)" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            <button type="submit" class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium transition">
+              + Create Team &amp; Key
+            </button>
+          </form>
+        </div>
+
+        <div id="teams-list" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+      </section>
+
+      <!-- TAB 3: PROMPT REGISTRY -->
+      <section id="tab-prompts" class="hidden space-y-6">
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-sm font-semibold text-white mb-4">Create New Versioned Prompt</h2>
+          <form id="create-prompt-form" onsubmit="handleCreatePrompt(event)" class="space-y-3 text-xs">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <input name="name" required placeholder="Prompt name (e.g. support-triage)" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              <input name="description" placeholder="Description" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            </div>
+            <textarea name="template" required rows="3" placeholder="Prompt template with {{variables}}, e.g. Help {{customer_tier}} customer with {{issue}}." class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono"></textarea>
+            <button type="submit" class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium">
+              + Create Prompt (v1 Live)
+            </button>
+          </form>
+        </div>
+        <div id="prompts-list" class="space-y-4"></div>
+      </section>
+
+      <!-- TAB 4: EVALS LAB -->
+      <section id="tab-evals" class="hidden space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="glass-card rounded-xl p-5">
+            <h2 class="text-sm font-semibold text-white mb-3">Launch 2×2 Prompt × Model Eval Run</h2>
+            <form id="launch-eval-form" onsubmit="handleLaunchEval(event)" class="space-y-3 text-xs">
+              <input name="name" required placeholder="Run name (e.g. Refund v1 vs v2)" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              <div class="grid grid-cols-2 gap-3">
+                <select id="eval-dataset-select" name="dataset_id" required class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white"></select>
+                <select id="eval-prompt-select" name="prompt_name" required class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white"></select>
+              </div>
+              <input name="versions" value="1,2" placeholder="Prompt versions (comma-sep, e.g. 1,2)" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              <div class="grid grid-cols-2 gap-3">
+                <select id="eval-model-1" name="model_1" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white"></select>
+                <select id="eval-model-2" name="model_2" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white"></select>
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium">
+                Launch Background Eval Job
+              </button>
+            </form>
+          </div>
+          <div class="glass-card rounded-xl p-5">
+            <h2 class="text-sm font-semibold text-white mb-3">Available Eval Datasets</h2>
+            <div id="eval-datasets-list" class="space-y-2 text-xs"></div>
+          </div>
+        </div>
+
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-sm font-semibold text-white mb-4">Eval Runs &amp; Comparison Matrices</h2>
+          <div id="eval-runs-list" class="space-y-4"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: SHADOW TRAFFIC -->
+      <section id="tab-shadow" class="hidden space-y-6">
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-sm font-semibold text-white mb-4">Shadow Traffic Pairwise Comparison Report (G3)</h2>
+          <div id="shadow-pairs-grid" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+        </div>
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-sm font-semibold text-white mb-4">Recent Shadow vs Primary Samples</h2>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th class="py-2 pr-3">Trace</th>
+                  <th class="py-2 px-3">Primary → Shadow</th>
+                  <th class="py-2 px-3">Similarity</th>
+                  <th class="py-2 px-3">Latency Δ</th>
+                  <th class="py-2 px-3">Cost Δ (₹)</th>
+                  <th class="py-2 pl-3">Previews</th>
+                </tr>
+              </thead>
+              <tbody id="shadow-recent-tbody" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: TRACES EXPLORER -->
+      <section id="tab-traces" class="hidden space-y-4">
+        <div class="glass-card rounded-xl p-4 flex flex-wrap items-center gap-3 text-xs">
+          <input id="trace-filter-id" placeholder="Filter by trace_id..." class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white w-56" />
+          <select id="trace-filter-provider" class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white">
+            <option value="">All Providers</option>
+            <option value="gemini">gemini</option>
+            <option value="openrouter">openrouter</option>
+            <option value="openai">openai</option>
+            <option value="groq">groq</option>
+            <option value="cache">cache</option>
+          </select>
+          <label class="inline-flex items-center gap-1.5 text-slate-300">
+            <input id="trace-filter-cache" type="checkbox" class="rounded bg-slate-900 border-slate-700" />
+            Cache Hits
+          </label>
+          <label class="inline-flex items-center gap-1.5 text-slate-300">
+            <input id="trace-filter-fallback" type="checkbox" class="rounded bg-slate-900 border-slate-700" />
+            Fallbacks
+          </label>
+          <label class="inline-flex items-center gap-1.5 text-slate-300">
+            <input id="trace-filter-errors" type="checkbox" class="rounded bg-slate-900 border-slate-700" />
+            Errors
+          </label>
+          <button onclick="loadTraces()" class="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium">
+            Apply
+          </button>
+        </div>
+
+        <div class="glass-card rounded-xl p-5 overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="text-slate-400 border-b border-slate-800">
+              <tr>
+                <th class="py-2 pr-3">Time</th>
+                <th class="py-2 px-3">Trace ID</th>
+                <th class="py-2 px-3">Team</th>
+                <th class="py-2 px-3">Provider / Model</th>
+                <th class="py-2 px-3">Tokens</th>
+                <th class="py-2 px-3">Cost (₹)</th>
+                <th class="py-2 px-3">Latency</th>
+                <th class="py-2 px-3">Status</th>
+                <th class="py-2 pl-3">Signals</th>
+              </tr>
+            </thead>
+            <tbody id="traces-tbody" class="divide-y divide-slate-800/70"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 7: REFUND AGENT PLAYGROUND -->
+      <section id="tab-agent" class="hidden grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div class="lg:col-span-2 space-y-4">
+          <div class="glass-card rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between">
+              <div>
+                <h2 class="text-sm font-semibold text-white">Tomato Refund-Resolution Agent (M8)</h2>
+                <p class="text-xs text-slate-400">Talks to LLMs strictly through Tomato Gateway · Live Prompt Registry · PII Redaction</p>
+              </div>
+              <select id="agent-chaos-select" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-200">
+                <option value="">Chaos: Off</option>
+                <option value="fail-provider=openrouter">Chaos: Fail OpenRouter</option>
+                <option value="fail-provider=gemini">Chaos: Fail Gemini</option>
+              </select>
+            </div>
+
+            <div id="agent-scenarios" class="flex flex-wrap gap-2"></div>
+
+            <form onsubmit="handleAgentSend(event)" class="flex gap-2">
+              <input
+                id="agent-input"
+                required
+                placeholder="Describe a delivery issue (e.g. Order ORD-1001 was 43 mins late, call +91 9876543210)..."
+                class="flex-1 text-xs px-3 py-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+              />
+              <button
+                id="agent-send-btn"
+                type="submit"
+                class="px-4 py-2.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-medium text-white transition"
+              >
+                Send to Agent
+              </button>
+            </form>
+          </div>
+
+          <div id="agent-result-panel" class="hidden glass-card rounded-xl p-5 space-y-4"></div>
+        </div>
+
+        <div class="glass-card rounded-xl p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-white">Mock Orders DB</h2>
+            <button onclick="resetMockOrders()" class="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">
+              Reset DB
+            </button>
+          </div>
+          <div id="mock-orders-list" class="space-y-2.5 text-xs"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Trace Detail Drawer -->
+    <div id="trace-drawer" class="hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex justify-end">
+      <div class="w-full max-w-2xl bg-slate-950 border-l border-slate-800 h-full overflow-y-auto p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div>
+            <h3 class="text-sm font-semibold text-white">Trace Inspector</h3>
+            <p id="drawer-trace-id" class="text-xs font-mono text-slate-400"></p>
+          </div>
+          <button onclick="closeTraceDrawer()" class="text-xs px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">
+            Close
+          </button>
+        </div>
+        <div id="drawer-spans" class="space-y-4"></div>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

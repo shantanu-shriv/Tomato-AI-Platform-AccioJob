@@ -5,6 +5,7 @@ import signal
 from tomato_shared import close_db, close_redis, init_db
 
 from tomato_eval_worker.runner import EvalRunner
+from tomato_eval_worker.shadow import ShadowConsumer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,13 +24,17 @@ async def main() -> None:
         except NotImplementedError:
             pass
 
-    runner = EvalRunner()
+    eval_runner = EvalRunner()
+    shadow_consumer = ShadowConsumer()
     try:
-        await runner.run_forever(stop_event=stop_event)
+        await asyncio.gather(
+            eval_runner.run_forever(stop_event=stop_event),
+            shadow_consumer.run_forever(stop_event=stop_event),
+        )
     finally:
         await close_redis()
         await close_db()
-        logger.info("Eval worker shut down cleanly.")
+        logger.info("Eval & shadow worker shut down cleanly.")
 
 
 if __name__ == "__main__":

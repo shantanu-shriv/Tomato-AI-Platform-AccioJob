@@ -91,7 +91,7 @@ services:
       - "8080:80"
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./infra/nginx/index.html:/usr/share/nginx/html/index.html:ro
+      - ./services/admin-ui:/usr/share/nginx/html:ro
     depends_on:
       - gateway
       - control-plane
