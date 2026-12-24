@@ -12,6 +12,7 @@ from tomato_gateway.limits import flush_usage_background_tasks
 from tomato_gateway.providers import close_http_client, get_provider_registry
 from tomato_gateway.resilience import get_circuit_breaker
 from tomato_gateway.routers import chat, eval_compat
+from tomato_gateway.tracing import flush_trace_publish_tasks
 
 
 @asynccontextmanager
@@ -21,6 +22,7 @@ async def lifespan(_app: FastAPI):
     if get_settings().semantic_cache_enabled:
         await asyncio.to_thread(warm_embedding_model)
     yield
+    await flush_trace_publish_tasks()
     await flush_cache_background_tasks()
     await flush_usage_background_tasks()
     await close_http_client()

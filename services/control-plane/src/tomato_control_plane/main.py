@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from tomato_shared import close_db, close_redis, get_settings, init_db
 
-from tomato_control_plane.routers import cache, eval_hooks, teams
+from tomato_control_plane.routers import cache, eval_hooks, observability, teams
 
 
 @asynccontextmanager
@@ -28,6 +28,7 @@ app.add_middleware(
 app.include_router(teams.router)
 app.include_router(eval_hooks.router)
 app.include_router(cache.router)
+app.include_router(observability.router)
 
 
 @app.get("/health")

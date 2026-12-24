@@ -6,9 +6,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from tomato_shared.config import get_settings
+from tomato_shared.models import utcnow
 from tomato_shared.pii import redact_messages
 from tomato_shared.pricing import MODEL_CATALOG, calculate_cost_inr
-from tomato_shared.schemas import ChatCompletionRequest, KeyAuthContext
+from tomato_shared.schemas import ChatCompletionRequest, KeyAuthContext, TraceEvent
 
 from tomato_gateway.auth import authenticate_request
 from tomato_gateway.cache import (
@@ -32,6 +33,11 @@ from tomato_gateway.resilience import (
     ResilientDispatcher,
     get_circuit_breaker,
     parse_chaos_fail_providers,
+)
+from tomato_gateway.tracing import (
+    extract_request_preview,
+    make_safe_preview,
+    publish_trace_async,
 )
 
 router = APIRouter(prefix="/v1", tags=["openai-gateway"])
@@ -66,6 +72,13 @@ async def list_models(_auth: KeyAuthContext = Depends(authenticate_request)):
     return {"object": "list", "data": data}
 
 
+def _extract_cached_preview(response_json: dict[str, Any]) -> str | None:
+    choices = response_json.get("choices") or []
+    if choices and isinstance(choices[0].get("message"), dict):
+        return make_safe_preview(str(choices[0]["message"].get("content") or ""))
+    return None
+
+
 @router.post("/chat/completions")
 async def chat_completions(
     body: ChatCompletionRequest,
@@ -74,36 +87,17 @@ async def chat_completions(
 ):
     req_start = time.perf_counter()
     request_id = f"req_{uuid.uuid4().hex[:16]}"
+    incoming_trace_id = (request.headers.get("x-tomato-trace-id") or "").strip()
+    trace_id = incoming_trace_id[:64] if incoming_trace_id else f"tr_{uuid.uuid4().hex[:16]}"
+    prompt_name = (request.headers.get("x-tomato-prompt") or "").strip() or None
+    prompt_version_hdr = (request.headers.get("x-tomato-prompt-version") or "").strip()
+    prompt_version = int(prompt_version_hdr) if prompt_version_hdr.isdigit() else None
     settings = get_settings()
 
-    # M3: Atomic single-roundtrip budget & sliding-window RPM pre-flight check
-    preflight = await enforce_limits_preflight(auth_ctx=auth_ctx, request_id=request_id)
-
     payload = body.model_dump(exclude_none=True)
+    raw_preview = extract_request_preview(payload.get("messages") or [])
 
-    # M5 Guardrail 1: Blocked-topics policy check BEFORE any LLM or cache call
-    topic_check = check_blocked_topics(payload["messages"], auth_ctx.blocked_topics)
-    if topic_check.blocked:
-        raise GatewayError(
-            status_code=400,
-            message=(
-                f"Request blocked by team guardrail policy: "
-                f"topic '{topic_check.matched_topic}' is not allowed."
-            ),
-            error_type="policy_violation",
-            code="blocked_topic",
-            headers={
-                "X-Tomato-Request-Id": request_id,
-                "X-Tomato-Guardrail-Blocked": "true",
-                "X-Tomato-Blocked-Topic": topic_check.matched_topic or "",
-            },
-        )
-
-    # M5 Guardrail 2: PII redaction (phone, email, Aadhaar, PAN) BEFORE provider or cache
-    redacted_messages, pii_types = redact_messages(payload["messages"])
-    payload["messages"] = redacted_messages
-
-    # Per-route policy override (defaults to team's policy)
+    # Resolve routing policy early so error traces record it accurately
     header_policy = (request.headers.get("x-tomato-policy") or "").strip().lower()
     if header_policy:
         if header_policy not in VALID_POLICIES:
@@ -115,10 +109,88 @@ async def chat_completions(
                 ),
                 error_type="invalid_request_error",
                 code="invalid_routing_policy",
+                headers={"X-Tomato-Trace-Id": trace_id, "X-Tomato-Request-Id": request_id},
             )
         effective_policy = header_policy
     else:
         effective_policy = auth_ctx.routing_policy
+
+    # M3: Atomic single-roundtrip budget & sliding-window RPM pre-flight check
+    try:
+        preflight = await enforce_limits_preflight(auth_ctx=auth_ctx, request_id=request_id)
+    except GatewayError as exc:
+        elapsed = round((time.perf_counter() - req_start) * 1000.0, 2)
+        exc.headers.setdefault("X-Tomato-Trace-Id", trace_id)
+        exc.headers.setdefault("X-Tomato-Request-Id", request_id)
+        publish_trace_async(
+            TraceEvent(
+                trace_id=trace_id,
+                request_id=request_id,
+                created_at=utcnow(),
+                team_id=auth_ctx.team_id,
+                api_key_id=auth_ctx.api_key_id,
+                routing_policy=effective_policy,
+                requested_model=body.model,
+                latency_ms=elapsed,
+                gateway_overhead_ms=elapsed,
+                status_code=exc.status_code,
+                error_type=exc.code or exc.error_type,
+                error_message=exc.message,
+                is_stream=body.stream,
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                request_preview=raw_preview,
+            )
+        )
+        raise
+
+    # M5 Guardrail 1: Blocked-topics policy check BEFORE any LLM or cache call
+    topic_check = check_blocked_topics(payload["messages"], auth_ctx.blocked_topics)
+    if topic_check.blocked:
+        elapsed = round((time.perf_counter() - req_start) * 1000.0, 2)
+        err_msg = (
+            f"Request blocked by team guardrail policy: "
+            f"topic '{topic_check.matched_topic}' is not allowed."
+        )
+        publish_trace_async(
+            TraceEvent(
+                trace_id=trace_id,
+                request_id=request_id,
+                created_at=utcnow(),
+                team_id=auth_ctx.team_id,
+                api_key_id=auth_ctx.api_key_id,
+                routing_policy=effective_policy,
+                requested_model=body.model,
+                latency_ms=elapsed,
+                gateway_overhead_ms=elapsed,
+                status_code=400,
+                error_type="blocked_topic",
+                error_message=err_msg,
+                is_stream=body.stream,
+                guardrail_blocked=True,
+                blocked_topic=topic_check.matched_topic,
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                request_preview=raw_preview,
+            )
+        )
+        raise GatewayError(
+            status_code=400,
+            message=err_msg,
+            error_type="policy_violation",
+            code="blocked_topic",
+            headers={
+                "X-Tomato-Trace-Id": trace_id,
+                "X-Tomato-Request-Id": request_id,
+                "X-Tomato-Guardrail-Blocked": "true",
+                "X-Tomato-Blocked-Topic": topic_check.matched_topic or "",
+            },
+        )
+
+    # M5 Guardrail 2: PII redaction (phone, email, Aadhaar, PAN) BEFORE provider or cache
+    redacted_messages, pii_types = redact_messages(payload["messages"])
+    payload["messages"] = redacted_messages
+    safe_req_preview = extract_request_preview(redacted_messages)
 
     pinned_provider = (request.headers.get("x-tomato-provider") or "").strip().lower() or None
     chaos_fail_providers = parse_chaos_fail_providers(request.headers.get("x-tomato-chaos"))
@@ -158,12 +230,42 @@ async def chat_completions(
             if cache_hit is not None:
                 total_latency_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
                 cached_model = str(cache_hit.response_json.get("model") or body.model)
+                publish_trace_async(
+                    TraceEvent(
+                        trace_id=trace_id,
+                        request_id=request_id,
+                        created_at=utcnow(),
+                        team_id=auth_ctx.team_id,
+                        api_key_id=auth_ctx.api_key_id,
+                        routing_policy=effective_policy,
+                        requested_model=body.model,
+                        resolved_model=cached_model,
+                        provider="cache",
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        cost_inr=0.0,
+                        latency_ms=total_latency_ms,
+                        provider_latency_ms=0.0,
+                        gateway_overhead_ms=total_latency_ms,
+                        status_code=200,
+                        is_stream=body.stream,
+                        cache_hit=True,
+                        cache_similarity=cache_hit.similarity,
+                        pii_redacted_types=pii_types,
+                        prompt_name=prompt_name,
+                        prompt_version=prompt_version,
+                        request_preview=safe_req_preview,
+                        response_preview=_extract_cached_preview(cache_hit.response_json),
+                    )
+                )
                 hit_headers = {
                     "X-RateLimit-Limit": str(preflight.rpm_limit),
                     "X-RateLimit-Remaining": str(preflight.rpm_remaining),
                     "X-Budget-Remaining-INR": (
                         f"{max(0.0, preflight.budget_inr - preflight.spent_inr_before):.6f}"
                     ),
+                    "X-Tomato-Trace-Id": trace_id,
                     "X-Tomato-Request-Id": request_id,
                     "X-Tomato-Provider": "cache",
                     "X-Tomato-Model": cached_model,
@@ -200,13 +302,41 @@ async def chat_completions(
     dispatcher = ResilientDispatcher(registry=registry, circuit_breaker=cb)
 
     if body.stream:
-        outcome = await dispatcher.dispatch_stream(
-            policy=effective_policy,
-            requested_model=body.model,
-            payload=payload,
-            chaos_fail_providers=chaos_fail_providers,
-            pinned_provider=pinned_provider,
-        )
+        try:
+            outcome = await dispatcher.dispatch_stream(
+                policy=effective_policy,
+                requested_model=body.model,
+                payload=payload,
+                chaos_fail_providers=chaos_fail_providers,
+                pinned_provider=pinned_provider,
+            )
+        except GatewayError as exc:
+            elapsed = round((time.perf_counter() - req_start) * 1000.0, 2)
+            exc.headers.setdefault("X-Tomato-Trace-Id", trace_id)
+            exc.headers.setdefault("X-Tomato-Request-Id", request_id)
+            publish_trace_async(
+                TraceEvent(
+                    trace_id=trace_id,
+                    request_id=request_id,
+                    created_at=utcnow(),
+                    team_id=auth_ctx.team_id,
+                    api_key_id=auth_ctx.api_key_id,
+                    routing_policy=effective_policy,
+                    requested_model=body.model,
+                    latency_ms=elapsed,
+                    gateway_overhead_ms=elapsed,
+                    status_code=exc.status_code,
+                    error_type=exc.code or exc.error_type,
+                    error_message=exc.message,
+                    is_stream=True,
+                    pii_redacted_types=pii_types,
+                    prompt_name=prompt_name,
+                    prompt_version=prompt_version,
+                    request_preview=safe_req_preview,
+                )
+            )
+            raise
+
         stream_session = outcome.session
         pre_stream_overhead_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
 
@@ -229,6 +359,39 @@ async def chat_completions(
                     auth_ctx=auth_ctx,
                     cost_inr=cost_inr,
                     total_tokens=total_tokens,
+                )
+                total_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
+                overhead_ms = round(max(0.0, total_ms - stream_session.provider_latency_ms), 2)
+                publish_trace_async(
+                    TraceEvent(
+                        trace_id=trace_id,
+                        request_id=request_id,
+                        created_at=utcnow(),
+                        team_id=auth_ctx.team_id,
+                        api_key_id=auth_ctx.api_key_id,
+                        routing_policy=effective_policy,
+                        requested_model=body.model,
+                        resolved_model=stream_session.model,
+                        provider=stream_session.provider,
+                        prompt_tokens=stream_session.prompt_tokens,
+                        completion_tokens=stream_session.completion_tokens,
+                        total_tokens=total_tokens,
+                        cost_inr=cost_inr,
+                        latency_ms=total_ms,
+                        provider_latency_ms=stream_session.provider_latency_ms,
+                        gateway_overhead_ms=overhead_ms,
+                        status_code=200,
+                        is_stream=True,
+                        cache_hit=False,
+                        fallback_used=outcome.fallback_used,
+                        failed_providers=list(outcome.failed_providers),
+                        pii_redacted_types=pii_types,
+                        prompt_name=prompt_name,
+                        prompt_version=prompt_version,
+                        request_preview=safe_req_preview,
+                        response_preview=make_safe_preview(stream_session.response_text),
+                        tool_calls_count=stream_session.tool_calls_count,
+                    )
                 )
                 if (
                     cache_status == "MISS"
@@ -276,6 +439,7 @@ async def chat_completions(
             "X-Budget-Remaining-INR": (
                 f"{max(0.0, preflight.budget_inr - preflight.spent_inr_before):.6f}"
             ),
+            "X-Tomato-Trace-Id": trace_id,
             "X-Tomato-Request-Id": request_id,
             "X-Tomato-Provider": stream_session.provider,
             "X-Tomato-Model": stream_session.model,
@@ -295,13 +459,41 @@ async def chat_completions(
             headers=headers,
         )
 
-    outcome = await dispatcher.dispatch(
-        policy=effective_policy,
-        requested_model=body.model,
-        payload=payload,
-        chaos_fail_providers=chaos_fail_providers,
-        pinned_provider=pinned_provider,
-    )
+    try:
+        outcome = await dispatcher.dispatch(
+            policy=effective_policy,
+            requested_model=body.model,
+            payload=payload,
+            chaos_fail_providers=chaos_fail_providers,
+            pinned_provider=pinned_provider,
+        )
+    except GatewayError as exc:
+        elapsed = round((time.perf_counter() - req_start) * 1000.0, 2)
+        exc.headers.setdefault("X-Tomato-Trace-Id", trace_id)
+        exc.headers.setdefault("X-Tomato-Request-Id", request_id)
+        publish_trace_async(
+            TraceEvent(
+                trace_id=trace_id,
+                request_id=request_id,
+                created_at=utcnow(),
+                team_id=auth_ctx.team_id,
+                api_key_id=auth_ctx.api_key_id,
+                routing_policy=effective_policy,
+                requested_model=body.model,
+                latency_ms=elapsed,
+                gateway_overhead_ms=elapsed,
+                status_code=exc.status_code,
+                error_type=exc.code or exc.error_type,
+                error_message=exc.message,
+                is_stream=False,
+                pii_redacted_types=pii_types,
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                request_preview=safe_req_preview,
+            )
+        )
+        raise
+
     result = outcome.result
     acc_prompt_tokens = result.prompt_tokens
     acc_completion_tokens = result.completion_tokens
@@ -393,15 +585,52 @@ async def chat_completions(
                     cost_inr=acc_cost_inr,
                     total_tokens=acc_total_tokens,
                 )
+                total_latency_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
+                overhead_ms = round(max(0.0, total_latency_ms - acc_provider_latency_ms), 2)
+                err_msg = (
+                    "Model output failed JSON schema validation after 1 automatic repair retry: "
+                    f"{re_check.error}"
+                )
+                publish_trace_async(
+                    TraceEvent(
+                        trace_id=trace_id,
+                        request_id=request_id,
+                        created_at=utcnow(),
+                        team_id=auth_ctx.team_id,
+                        api_key_id=auth_ctx.api_key_id,
+                        routing_policy=effective_policy,
+                        requested_model=body.model,
+                        resolved_model=repair_res.model,
+                        provider=repair_res.provider,
+                        prompt_tokens=acc_prompt_tokens,
+                        completion_tokens=acc_completion_tokens,
+                        total_tokens=acc_total_tokens,
+                        cost_inr=acc_cost_inr,
+                        latency_ms=total_latency_ms,
+                        provider_latency_ms=acc_provider_latency_ms,
+                        gateway_overhead_ms=overhead_ms,
+                        status_code=422,
+                        error_type="json_schema_validation_failed",
+                        error_message=err_msg,
+                        is_stream=False,
+                        fallback_used=fallback_used,
+                        failed_providers=failed_providers,
+                        pii_redacted_types=pii_types,
+                        repair_retry_used=True,
+                        repair_succeeded=False,
+                        prompt_name=prompt_name,
+                        prompt_version=prompt_version,
+                        request_preview=safe_req_preview,
+                        response_preview=make_safe_preview(repair_res.response_text),
+                    )
+                )
                 raise GatewayError(
                     status_code=422,
-                    message=(
-                        "Model output failed JSON schema validation after 1 automatic repair retry: "
-                        f"{re_check.error}"
-                    ),
+                    message=err_msg,
                     error_type="schema_validation_error",
                     code="json_schema_validation_failed",
                     headers={
+                        "X-Tomato-Trace-Id": trace_id,
                         "X-Tomato-Request-Id": request_id,
                         "X-Tomato-Schema-Valid": "false",
                         "X-Tomato-Repair-Retry": "true",
@@ -434,10 +663,46 @@ async def chat_completions(
     total_latency_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
     overhead_ms = round(max(0.0, total_latency_ms - acc_provider_latency_ms), 2)
 
+    # M7: Non-blocking async trace publish
+    publish_trace_async(
+        TraceEvent(
+            trace_id=trace_id,
+            request_id=request_id,
+            created_at=utcnow(),
+            team_id=auth_ctx.team_id,
+            api_key_id=auth_ctx.api_key_id,
+            routing_policy=effective_policy,
+            requested_model=body.model,
+            resolved_model=result.model,
+            provider=result.provider,
+            prompt_tokens=acc_prompt_tokens,
+            completion_tokens=acc_completion_tokens,
+            total_tokens=acc_total_tokens,
+            cost_inr=acc_cost_inr,
+            latency_ms=total_latency_ms,
+            provider_latency_ms=acc_provider_latency_ms,
+            gateway_overhead_ms=overhead_ms,
+            status_code=200,
+            is_stream=False,
+            cache_hit=False,
+            fallback_used=fallback_used,
+            failed_providers=failed_providers,
+            pii_redacted_types=pii_types,
+            repair_retry_used=repair_retry_used,
+            repair_succeeded=repair_succeeded,
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            request_preview=safe_req_preview,
+            response_preview=make_safe_preview(result.response_text),
+            tool_calls_count=result.tool_calls_count,
+        )
+    )
+
     headers = {
         "X-RateLimit-Limit": str(preflight.rpm_limit),
         "X-RateLimit-Remaining": str(preflight.rpm_remaining),
         "X-Budget-Remaining-INR": f"{max(0.0, auth_ctx.budget_inr - new_spent_inr):.6f}",
+        "X-Tomato-Trace-Id": trace_id,
         "X-Tomato-Request-Id": request_id,
         "X-Tomato-Provider": result.provider,
         "X-Tomato-Model": result.model,

@@ -1,14 +1,35 @@
 import asyncio
 import logging
+import signal
 
-logging.basicConfig(level=logging.INFO)
+from tomato_shared import close_db, close_redis, init_db
+
+from tomato_trace_worker.consumer import TraceConsumer
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
 logger = logging.getLogger("tomato.trace_worker")
 
 
 async def main() -> None:
-    logger.info("Trace worker scaffold started (full consumer implemented in Task 8).")
-    while True:
-        await asyncio.sleep(60)
+    await init_db()
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    consumer = TraceConsumer()
+    try:
+        await consumer.run_forever(stop_event=stop_event)
+    finally:
+        await close_redis()
+        await close_db()
+        logger.info("Trace worker shut down cleanly.")
 
 
 if __name__ == "__main__":
