@@ -1,4 +1,6 @@
+import asyncio
 import json
+import logging
 import time
 import uuid
 from collections import OrderedDict
@@ -6,11 +8,37 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+from redis.exceptions import RedisError
+from tomato_shared.redis_client import KEY_GEMINI_TC_PREFIX, get_redis
 
-# Bounded cache mapping tool_call_id -> Gemini extra_content (thought_signature)
-# so standard OpenAI clients that strip non-standard fields work seamlessly in multi-turn tool loops.
+from tomato_gateway.providers.base import (
+    BaseProviderAdapter,
+    ProviderCompletionResult,
+    ProviderError,
+    ProviderStreamSession,
+    is_retryable_status,
+)
+from tomato_gateway.providers.tokens import estimate_messages_tokens, estimate_text_tokens
+
+logger = logging.getLogger("tomato.providers.openai_compat")
+
+# Two-tier cache (in-process L1 + Redis L2) mapping tool_call_id -> Gemini extra_content
+# (thought_signature) so multi-turn tool loops work across multiple Gateway workers.
 _GEMINI_TOOL_EXTRA_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _GEMINI_CACHE_MAX = 2048
+_GEMINI_REDIS_TTL_SECONDS = 300
+_gemini_bg_tasks: set[asyncio.Task] = set()
+
+
+async def _persist_gemini_extra_redis(tc_id: str, extra: dict[str, Any]) -> None:
+    try:
+        await get_redis().set(
+            f"{KEY_GEMINI_TC_PREFIX}{tc_id}",
+            json.dumps(extra, separators=(",", ":")),
+            ex=_GEMINI_REDIS_TTL_SECONDS,
+        )
+    except RedisError as exc:
+        logger.debug("Redis Gemini thought_signature store skipped for %s: %s", tc_id, exc)
 
 
 def _remember_gemini_extra(tc_id: str, extra: dict[str, Any]) -> None:
@@ -20,9 +48,58 @@ def _remember_gemini_extra(tc_id: str, extra: dict[str, Any]) -> None:
     _GEMINI_TOOL_EXTRA_CACHE.move_to_end(tc_id)
     while len(_GEMINI_TOOL_EXTRA_CACHE) > _GEMINI_CACHE_MAX:
         _GEMINI_TOOL_EXTRA_CACHE.popitem(last=False)
+    try:
+        task = asyncio.create_task(_persist_gemini_extra_redis(tc_id, extra))
+    except RuntimeError:
+        return
+    _gemini_bg_tasks.add(task)
+    task.add_done_callback(_gemini_bg_tasks.discard)
 
 
-def _reattach_gemini_thought_signatures(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def flush_gemini_extra_tasks() -> None:
+    if _gemini_bg_tasks:
+        await asyncio.gather(*list(_gemini_bg_tasks), return_exceptions=True)
+
+
+async def _reattach_gemini_thought_signatures(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    # Collect any tool_call_ids missing extra_content and not present in L1
+    missing_ids: list[str] = []
+    has_assistant_tcs = False
+    for msg in messages:
+        if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+            has_assistant_tcs = True
+            for tc in msg["tool_calls"]:
+                if not tc.get("extra_content"):
+                    tc_id = str(tc.get("id") or "")
+                    if tc_id and tc_id not in _GEMINI_TOOL_EXTRA_CACHE:
+                        missing_ids.append(tc_id)
+
+    if not has_assistant_tcs:
+        return messages
+
+    # Single batched Redis MGET for any cross-worker tool_call_ids missing from L1
+    if missing_ids:
+        unique_ids = list(dict.fromkeys(missing_ids))
+        try:
+            raw_vals = await get_redis().mget(
+                *[f"{KEY_GEMINI_TC_PREFIX}{tid}" for tid in unique_ids]
+            )
+            for tid, raw in zip(unique_ids, raw_vals, strict=True):
+                if raw:
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            _GEMINI_TOOL_EXTRA_CACHE[tid] = parsed
+                            _GEMINI_TOOL_EXTRA_CACHE.move_to_end(tid)
+                    except json.JSONDecodeError:
+                        continue
+            while len(_GEMINI_TOOL_EXTRA_CACHE) > _GEMINI_CACHE_MAX:
+                _GEMINI_TOOL_EXTRA_CACHE.popitem(last=False)
+        except RedisError as exc:
+            logger.debug("Redis Gemini thought_signature lookup skipped: %s", exc)
+
     patched: list[dict[str, Any]] = []
     for msg in messages:
         if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
@@ -44,15 +121,6 @@ def _reattach_gemini_thought_signatures(messages: list[dict[str, Any]]) -> list[
         else:
             patched.append(msg)
     return patched
-
-from tomato_gateway.providers.base import (
-    BaseProviderAdapter,
-    ProviderCompletionResult,
-    ProviderError,
-    ProviderStreamSession,
-    is_retryable_status,
-)
-from tomato_gateway.providers.tokens import estimate_messages_tokens, estimate_text_tokens
 
 
 def _extract_error_message(resp: httpx.Response) -> str:
@@ -129,10 +197,12 @@ class OpenAICompatAdapter(BaseProviderAdapter):
         headers.update(self.extra_headers)
         return headers
 
-    def _build_body(self, model: str, payload: dict[str, Any], stream: bool) -> dict[str, Any]:
+    async def _build_body(
+        self, model: str, payload: dict[str, Any], stream: bool
+    ) -> dict[str, Any]:
         messages = payload["messages"]
         if self.name == "gemini":
-            messages = _reattach_gemini_thought_signatures(messages)
+            messages = await _reattach_gemini_thought_signatures(messages)
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -186,7 +256,7 @@ class OpenAICompatAdapter(BaseProviderAdapter):
         payload: dict[str, Any],
     ) -> ProviderCompletionResult:
         url = f"{self.base_url}/chat/completions"
-        body = self._build_body(model, payload, stream=False)
+        body = await self._build_body(model, payload, stream=False)
         t0 = time.perf_counter()
 
         try:
@@ -311,7 +381,7 @@ class OpenAICompatAdapter(BaseProviderAdapter):
         payload: dict[str, Any],
     ) -> ProviderStreamSession:
         url = f"{self.base_url}/chat/completions"
-        body = self._build_body(model, payload, stream=True)
+        body = await self._build_body(model, payload, stream=True)
         t0 = time.perf_counter()
 
         async def _open_stream(req_body: dict[str, Any]) -> httpx.Response:
@@ -420,6 +490,12 @@ class OpenAICompatAdapter(BaseProviderAdapter):
                                 elif not tc.get("id") and idx in tool_id_by_index:
                                     # Keep follow-up argument chunks clean
                                     pass
+                                if self.name == "gemini" and isinstance(
+                                    tc.get("extra_content"), dict
+                                ):
+                                    tc_id = str(tc.get("id") or tool_id_by_index.get(idx) or "")
+                                    if tc_id:
+                                        _remember_gemini_extra(tc_id, tc["extra_content"])
 
                     usage = chunk.get("usage")
                     if isinstance(usage, dict):

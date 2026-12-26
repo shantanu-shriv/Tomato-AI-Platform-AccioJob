@@ -65,6 +65,11 @@ def warm_embedding_model() -> None:
     _ = embed_text_sync("warmup")
 
 
+def is_embedding_model_loaded() -> bool:
+    """Return True once the local ONNX embedding model is initialized in memory."""
+    return _embedding_model is not None
+
+
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0

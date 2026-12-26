@@ -156,12 +156,38 @@ class TomatoRefundAgent:
         settings = get_settings()
         self.gateway_url = (gateway_url or settings.gateway_url).rstrip("/")
         self.api_key = api_key
+        self._owns_http_client = http_client is None
         self._http_client = http_client
+        self._sdk: AsyncOpenAI | None = None
 
     async def _get_api_key(self) -> str:
         if not self.api_key:
             self.api_key = await ensure_refund_agent_bootstrap()
         return self.api_key
+
+    async def _get_sdk(self) -> AsyncOpenAI:
+        if self._sdk is not None:
+            return self._sdk
+        api_key = await self._get_api_key()
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(
+                timeout=60.0,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        self._sdk = AsyncOpenAI(
+            api_key=api_key,
+            base_url=f"{self.gateway_url}/v1",
+            max_retries=0,
+            http_client=self._http_client,
+        )
+        return self._sdk
+
+    async def aclose(self) -> None:
+        self._sdk = None
+        if self._owns_http_client and self._http_client is not None:
+            if not self._http_client.is_closed:
+                await self._http_client.aclose()
+            self._http_client = None
 
     async def resolve(
         self,
@@ -174,7 +200,7 @@ class TomatoRefundAgent:
     ) -> AgentRunResult:
         t0 = time.perf_counter()
         trace_id = f"tr_refund_{uuid.uuid4().hex[:12]}"
-        api_key = await self._get_api_key()
+        sdk = await self._get_sdk()
 
         extra_headers: dict[str, str] = {
             "X-Tomato-Trace-Id": trace_id,
@@ -188,15 +214,6 @@ class TomatoRefundAgent:
         if chaos_header:
             extra_headers["X-Tomato-Chaos"] = chaos_header
 
-        client_kwargs: dict[str, Any] = {
-            "api_key": api_key,
-            "base_url": f"{self.gateway_url}/v1",
-            "max_retries": 0,
-        }
-        if self._http_client is not None:
-            client_kwargs["http_client"] = self._http_client
-
-        sdk = AsyncOpenAI(**client_kwargs)
         messages: list[dict[str, Any]] = [{"role": "user", "content": user_message}]
         tool_steps: list[dict[str, Any]] = []
         llm_hops: list[dict[str, Any]] = []

@@ -57,20 +57,45 @@ def render_prompt_template(
     return rendered
 
 
+def _prompt_cache_key(name: str, version: int | None = None) -> str:
+    if version is None:
+        return f"{KEY_PROMPT_LIVE_PREFIX}{name}"
+    return f"{KEY_PROMPT_LIVE_PREFIX}{name}:v{version}"
+
+
 async def cache_live_prompt(redis: Redis, resolved: ResolvedPrompt) -> None:
     try:
-        await redis.set(
-            f"{KEY_PROMPT_LIVE_PREFIX}{resolved.name}",
-            resolved.model_dump_json(),
+        payload = resolved.model_dump_json()
+        pipe = redis.pipeline(transaction=False)
+        pipe.set(_prompt_cache_key(resolved.name, None), payload, ex=PROMPT_CACHE_TTL_SECONDS)
+        pipe.set(
+            _prompt_cache_key(resolved.name, resolved.version),
+            payload,
             ex=PROMPT_CACHE_TTL_SECONDS,
         )
+        await pipe.execute()
     except RedisError as exc:
         logger.debug("Redis prompt cache write skipped for %s: %s", resolved.name, exc)
 
 
+async def get_cached_prompt(
+    redis: Redis,
+    name: str,
+    version: int | None = None,
+) -> ResolvedPrompt | None:
+    """Fast Redis-only prompt lookup (zero Postgres session allocation on hit)."""
+    try:
+        cached = await redis.get(_prompt_cache_key(name, version))
+        if cached:
+            return ResolvedPrompt.model_validate_json(cached)
+    except RedisError as exc:
+        logger.debug("Redis prompt cache read skipped for %s: %s", name, exc)
+    return None
+
+
 async def invalidate_live_prompt_cache(redis: Redis, name: str) -> None:
     try:
-        await redis.delete(f"{KEY_PROMPT_LIVE_PREFIX}{name}")
+        await redis.delete(_prompt_cache_key(name, None))
     except RedisError as exc:
         logger.debug("Redis prompt cache invalidate skipped for %s: %s", name, exc)
 
@@ -83,16 +108,12 @@ async def resolve_prompt(
 ) -> ResolvedPrompt | None:
     """
     Resolve a prompt by name.
-    - When version is None: resolves the LIVE version via Redis L1 cache (<1 ms) with DB fallback.
-    - When version is specified: fetches that exact immutable version from Postgres.
+    - Checks Redis cache first (<1 ms) for both live prompts and immutable pinned versions.
+    - Falls back to Postgres on cache miss and warms Redis.
     """
-    if version is None:
-        try:
-            cached = await redis.get(f"{KEY_PROMPT_LIVE_PREFIX}{name}")
-            if cached:
-                return ResolvedPrompt.model_validate_json(cached)
-        except RedisError as exc:
-            logger.debug("Redis prompt cache read skipped for %s: %s", name, exc)
+    cached = await get_cached_prompt(redis=redis, name=name, version=version)
+    if cached is not None:
+        return cached
 
     prompt = (
         await session.execute(select(Prompt).where(Prompt.name == name))
@@ -126,4 +147,13 @@ async def resolve_prompt(
     )
     if version is None:
         await cache_live_prompt(redis, resolved)
+    else:
+        try:
+            await redis.set(
+                _prompt_cache_key(name, version),
+                resolved.model_dump_json(),
+                ex=PROMPT_CACHE_TTL_SECONDS,
+            )
+        except RedisError as exc:
+            logger.debug("Redis pinned prompt cache write skipped for %s: %s", name, exc)
     return resolved

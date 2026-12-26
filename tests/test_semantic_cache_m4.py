@@ -264,3 +264,38 @@ async def test_semantic_cache_paraphrase_isolation_streaming_threshold_ttl_and_m
         finally:
             await _cleanup_team(team_a)
             await _cleanup_team(team_b)
+
+
+async def test_semantic_cache_fail_open_timeout(monkeypatch):
+    """Verify slow semantic cache lookup fails open to miss within timeout_ms ceiling."""
+    import asyncio
+
+    from tomato_gateway.cache import semantic as semantic_mod
+    from tomato_shared.redis_client import KEY_CACHE_STATS_PREFIX, get_redis
+
+    async def _slow_embed(_text: str) -> list[float]:
+        await asyncio.sleep(0.35)
+        return [0.0] * 384
+
+    monkeypatch.setattr(semantic_mod, "embed_text", _slow_embed)
+    team_id = f"timeout-team-{uuid.uuid4().hex[:8]}"
+    try:
+        t0 = time.perf_counter()
+        hit, vec = await semantic_mod.lookup_semantic_cache(
+            team_id=team_id,
+            model_bucket="policy:cheapest:rf:plain",
+            prompt_text="What is the capital of France?",
+            threshold=0.92,
+            timeout_ms=30.0,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert hit is None
+        assert vec == []
+        assert elapsed_ms < 200.0
+
+        await flush_cache_background_tasks()
+        raw = await get_redis().hgetall(f"{KEY_CACHE_STATS_PREFIX}{team_id}")
+        assert int(raw.get("timeouts", 0)) == 1
+        assert int(raw.get("misses", 0)) == 1
+    finally:
+        await get_redis().delete(f"{KEY_CACHE_STATS_PREFIX}{team_id}")

@@ -352,3 +352,66 @@ async def test_prompt_registry_zero_deploy_promote_and_2x2_eval_run():
                         await session.delete(team_obj)
                 await session.commit()
             await cp.delete(f"/api/prompts/{prompt_name}")
+
+
+async def test_prompt_redis_hit_skips_postgres_session(monkeypatch):
+    """Verify Gateway hot path skips Postgres session creation when prompt is warm in Redis."""
+    from tomato_gateway.routers import chat as chat_router
+    from tomato_shared.prompts import ResolvedPrompt, cache_live_prompt
+    from tomato_shared.redis_client import get_redis
+
+    prompt_name = f"hot-redis-prompt-{uuid.uuid4().hex[:8]}"
+    team_id = None
+    try:
+        async with AsyncClient(transport=ASGITransport(app=gateway_app), base_url="http://gw") as gw:
+            ev_team = await gw.post("/api/eval/team", json={"rpm": 60, "budget_inr": 50.0})
+            api_key = ev_team.json()["api_key"]
+            team_id = ev_team.json()["team_id"]
+
+            await cache_live_prompt(
+                get_redis(),
+                ResolvedPrompt(
+                    prompt_id="pid-hot-test",
+                    name=prompt_name,
+                    version=1,
+                    template="STRICT JSON for {{issue}}",
+                    variables=["issue"],
+                    is_live=True,
+                ),
+            )
+
+            def _forbid_db_session():
+                raise AssertionError("Postgres session must not be opened on Redis prompt hit!")
+
+            monkeypatch.setattr(chat_router, "get_session_factory", _forbid_db_session)
+
+            # Both live lookup and pinned version lookup must succeed purely from Redis
+            for extra in ({}, {"X-Tomato-Prompt-Version": "1"}):
+                resp = await gw.post(
+                    "/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "X-Tomato-Prompt": prompt_name,
+                        "X-Tomato-Prompt-Vars": json.dumps({"issue": "late delivery"}),
+                        "X-Tomato-Cache": "bypass",
+                        **extra,
+                    },
+                    json={"model": "auto", "messages": [{"role": "user", "content": "Help"}]},
+                )
+                assert resp.status_code == 200
+                assert resp.headers["x-tomato-prompt-version"] == "1"
+    finally:
+        await flush_trace_publish_tasks()
+        await flush_cache_background_tasks()
+        await flush_usage_background_tasks()
+        if team_id:
+            await clear_team_cache(team_id)
+            async with get_session_factory()() as session:
+                team_obj = await session.get(Team, team_id)
+                if team_obj:
+                    await session.delete(team_obj)
+                await session.commit()
+        await get_redis().delete(
+            f"tomato:prompt:live:{prompt_name}",
+            f"tomato:prompt:live:{prompt_name}:v1",
+        )

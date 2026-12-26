@@ -3,6 +3,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 from redis.exceptions import RedisError
 from sqlalchemy import update
@@ -87,8 +88,13 @@ class PreflightResult:
     token_budget: int
 
 
-# Track strong references to background DB sync tasks so Python GC never cancels them
-_background_tasks: set[asyncio.Task] = set()
+# Coalesced background Postgres usage flush state (eliminates hot-row UPDATE contention)
+USAGE_FLUSH_INTERVAL_SECONDS = 1.5
+_pending_team_usage: dict[str, list[float | int]] = {}
+_pending_key_last_used: dict[str, datetime] = {}
+_flush_timer_task: asyncio.Task | None = None
+_inflight_flush_tasks: set[asyncio.Task] = set()
+_db_flush_count: int = 0
 
 
 async def enforce_limits_preflight(
@@ -194,30 +200,84 @@ async def enforce_limits_preflight(
     )
 
 
-async def _persist_usage_postgres(
-    team_id: str,
-    api_key_id: str,
-    cost_inr: float,
-    total_tokens: int,
+async def _persist_usage_batch(
+    team_deltas: dict[str, list[float | int]],
+    key_timestamps: dict[str, datetime],
 ) -> None:
+    global _db_flush_count
+    if not team_deltas and not key_timestamps:
+        return
     try:
         async with get_session_factory()() as session:
-            await session.execute(
-                update(Team)
-                .where(Team.id == team_id)
-                .values(
-                    spent_inr=Team.spent_inr + cost_inr,
-                    tokens_used=Team.tokens_used + total_tokens,
+            # Update in deterministic sorted order to avoid lock-order inversion deadlocks
+            for team_id in sorted(team_deltas):
+                cost_delta, tok_delta = team_deltas[team_id]
+                await session.execute(
+                    update(Team)
+                    .where(Team.id == team_id)
+                    .values(
+                        spent_inr=Team.spent_inr + float(cost_delta),
+                        tokens_used=Team.tokens_used + int(tok_delta),
+                    )
                 )
-            )
-            await session.execute(
-                update(APIKey)
-                .where(APIKey.id == api_key_id)
-                .values(last_used_at=utcnow())
-            )
+            for key_id in sorted(key_timestamps):
+                await session.execute(
+                    update(APIKey)
+                    .where(APIKey.id == key_id)
+                    .values(last_used_at=key_timestamps[key_id])
+                )
             await session.commit()
+            _db_flush_count += 1
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Background Postgres usage sync failed for team %s: %s", team_id, exc)
+        logger.warning(
+            "Background Postgres batched usage sync failed (%d teams): %s",
+            len(team_deltas),
+            exc,
+        )
+        # Re-queue deltas so transient DB hiccups do not lose spend accounting
+        for team_id, (cost_delta, tok_delta) in team_deltas.items():
+            entry = _pending_team_usage.setdefault(team_id, [0.0, 0])
+            entry[0] = float(entry[0]) + float(cost_delta)
+            entry[1] = int(entry[1]) + int(tok_delta)
+        for key_id, ts in key_timestamps.items():
+            existing = _pending_key_last_used.get(key_id)
+            if existing is None or ts > existing:
+                _pending_key_last_used[key_id] = ts
+
+
+async def _flush_pending_usage_once() -> None:
+    if not _pending_team_usage and not _pending_key_last_used:
+        return
+    team_deltas = dict(_pending_team_usage)
+    key_timestamps = dict(_pending_key_last_used)
+    _pending_team_usage.clear()
+    _pending_key_last_used.clear()
+    await _persist_usage_batch(team_deltas, key_timestamps)
+
+
+async def _delayed_coalesced_flush() -> None:
+    global _flush_timer_task
+    try:
+        await asyncio.sleep(USAGE_FLUSH_INTERVAL_SECONDS)
+    except asyncio.CancelledError:
+        return
+    finally:
+        if _flush_timer_task is asyncio.current_task():
+            _flush_timer_task = None
+
+    task = asyncio.create_task(_flush_pending_usage_once())
+    _inflight_flush_tasks.add(task)
+    task.add_done_callback(_inflight_flush_tasks.discard)
+
+
+def _schedule_coalesced_flush() -> None:
+    global _flush_timer_task
+    if _flush_timer_task is not None and not _flush_timer_task.done():
+        return
+    try:
+        _flush_timer_task = asyncio.create_task(_delayed_coalesced_flush())
+    except RuntimeError:
+        _flush_timer_task = None
 
 
 async def record_usage(
@@ -228,7 +288,7 @@ async def record_usage(
 ) -> tuple[float, int]:
     """
     Atomically deduct exact provider tokens and INR cost in Redis (immediate enforcement)
-    and persist to Postgres asynchronously so the hot path is never blocked.
+    and coalesce Postgres writes across requests to eliminate hot-row lock contention.
     Returns (new_spent_inr, new_tokens_used).
     """
     cost_inr = max(0.0, float(cost_inr))
@@ -248,18 +308,32 @@ async def record_usage(
         logger.warning("Redis usage accounting update failed for team %s: %s", auth_ctx.team_id, exc)
 
     if sync_db_immediately:
-        await _persist_usage_postgres(auth_ctx.team_id, auth_ctx.api_key_id, cost_inr, total_tokens)
-    else:
-        task = asyncio.create_task(
-            _persist_usage_postgres(auth_ctx.team_id, auth_ctx.api_key_id, cost_inr, total_tokens)
+        await _persist_usage_batch(
+            {auth_ctx.team_id: [cost_inr, total_tokens]},
+            {auth_ctx.api_key_id: utcnow()},
         )
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
+    else:
+        entry = _pending_team_usage.setdefault(auth_ctx.team_id, [0.0, 0])
+        entry[0] = float(entry[0]) + cost_inr
+        entry[1] = int(entry[1]) + total_tokens
+        _pending_key_last_used[auth_ctx.api_key_id] = utcnow()
+        _schedule_coalesced_flush()
 
     return round(new_spent_inr, 6), new_tokens_used
 
 
 async def flush_usage_background_tasks() -> None:
-    """Await any pending background Postgres usage sync tasks (useful on shutdown/tests)."""
-    if _background_tasks:
-        await asyncio.gather(*list(_background_tasks), return_exceptions=True)
+    """Immediately flush any coalesced usage deltas to Postgres (used on shutdown/tests)."""
+    global _flush_timer_task
+    if _flush_timer_task is not None and not _flush_timer_task.done():
+        _flush_timer_task.cancel()
+        try:
+            await _flush_timer_task
+        except asyncio.CancelledError:
+            pass
+    _flush_timer_task = None
+
+    if _inflight_flush_tasks:
+        await asyncio.gather(*list(_inflight_flush_tasks), return_exceptions=True)
+
+    await _flush_pending_usage_once()

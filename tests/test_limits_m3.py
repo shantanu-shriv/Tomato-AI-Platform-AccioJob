@@ -327,6 +327,60 @@ async def test_token_budget_and_exact_usage_parity_streaming_and_sync():
             await _cleanup_team(team_id)
 
 
+async def test_usage_postgres_writes_coalesced_into_single_batch():
+    """Verify multiple rapid requests coalesce into 1 batched Postgres UPDATE while Redis is immediate."""
+    from tomato_gateway.limits import limiter as limiter_mod
+    from tomato_shared.schemas import KeyAuthContext
+
+    cp_transport = ASGITransport(app=control_plane_app)
+    async with AsyncClient(transport=cp_transport, base_url="http://cp") as cp:
+        t_resp = await cp.post(
+            "/api/teams",
+            json={
+                "name": f"coalesce-{uuid.uuid4().hex[:8]}",
+                "budget_inr": 100.0,
+                "token_budget": 100_000,
+                "default_key_rpm": 120,
+            },
+        )
+        assert t_resp.status_code == 201
+        team_data = t_resp.json()
+        team_id = team_data["id"]
+        key_id = team_data["api_keys"][0]["id"]
+        ctx = KeyAuthContext(
+            api_key_id=key_id,
+            team_id=team_id,
+            team_name=team_data["name"],
+            routing_policy="cheapest",
+            budget_inr=100.0,
+            token_budget=100_000,
+            rpm_limit=120,
+        )
+
+        try:
+            await flush_usage_background_tasks()
+            flushes_before = limiter_mod._db_flush_count
+
+            # Record 10 rapid requests -> Redis updates immediately, Postgres stays coalesced
+            for _ in range(10):
+                spent, tok = await limiter_mod.record_usage(ctx, cost_inr=0.25, total_tokens=100)
+            assert spent == pytest.approx(2.5, rel=1e-5)
+            assert tok == 1000
+            assert limiter_mod._db_flush_count == flushes_before
+
+            # Single flush persists all 10 deltas in 1 batched DB transaction
+            await flush_usage_background_tasks()
+            assert limiter_mod._db_flush_count == flushes_before + 1
+
+            async with get_session_factory()() as session:
+                db_team = await session.get(Team, team_id)
+                assert db_team is not None
+                assert db_team.tokens_used == 1000
+                assert db_team.spent_inr == pytest.approx(2.5, rel=1e-5)
+        finally:
+            await _cleanup_team(team_id)
+
+
 async def test_live_provider_usage_matches_reported_tokens():
     """Verify live Gemini call records exact provider-reported token counts in Control Plane."""
     if "gemini" not in get_settings().configured_providers():

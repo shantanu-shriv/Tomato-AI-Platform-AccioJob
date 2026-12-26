@@ -13,7 +13,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import delete, text, update
 from tomato_shared.config import get_settings
 from tomato_shared.database import get_session_factory
-from tomato_shared.embeddings import embed_text
+from tomato_shared.embeddings import embed_text, is_embedding_model_loaded
 from tomato_shared.models import SemanticCacheEntry, utcnow
 from tomato_shared.redis_client import KEY_CACHE_STATS_PREFIX, get_redis
 from tomato_shared.schemas import KeyAuthContext
@@ -99,21 +99,24 @@ def canonicalize_messages_for_embedding(messages: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-async def _record_cache_stat(team_id: str, hit: bool) -> None:
+async def _record_cache_stat(team_id: str, hit: bool, timed_out: bool = False) -> None:
     field = "hits" if hit else "misses"
     try:
         redis = get_redis()
         pipe = redis.pipeline(transaction=False)
         pipe.hincrby(f"{KEY_CACHE_STATS_PREFIX}{team_id}", field, 1)
         pipe.hincrby(f"{KEY_CACHE_STATS_PREFIX}global", field, 1)
+        if timed_out:
+            pipe.hincrby(f"{KEY_CACHE_STATS_PREFIX}{team_id}", "timeouts", 1)
+            pipe.hincrby(f"{KEY_CACHE_STATS_PREFIX}global", "timeouts", 1)
         await pipe.execute()
     except RedisError as exc:
         logger.debug("Redis cache stat update skipped: %s", exc)
 
 
-def _schedule_cache_stat(team_id: str, hit: bool) -> None:
+def _schedule_cache_stat(team_id: str, hit: bool, timed_out: bool = False) -> None:
     try:
-        task = asyncio.create_task(_record_cache_stat(team_id, hit=hit))
+        task = asyncio.create_task(_record_cache_stat(team_id, hit=hit, timed_out=timed_out))
     except RuntimeError:
         return
     _cache_bg_tasks.add(task)
@@ -137,34 +140,13 @@ def _format_vector_literal(vec: list[float]) -> str:
     return "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
 
 
-async def lookup_semantic_cache(
+async def _lookup_l2_pgvector(
     team_id: str,
     model_bucket: str,
     prompt_text: str,
     threshold: float,
+    l1_key: tuple[str, str, str],
 ) -> tuple[SemanticCacheHit | None, list[float]]:
-    """
-    Embed prompt_text and search pgvector for the closest unexpired cache entry
-    strictly isolated to `team_id` and `model_bucket`.
-    Returns (hit_or_none, query_embedding) so misses can reuse the embedding on write.
-    """
-    p_hash = _prompt_hash(prompt_text)
-    l1_key = (team_id, model_bucket, p_hash)
-    l1_entry = _L1_EXACT_CACHE.get(l1_key)
-    if l1_entry is not None:
-        exp_mono, entry_id, resp_json = l1_entry
-        if time.monotonic() < exp_mono:
-            _schedule_cache_stat(team_id, hit=True)
-            return (
-                SemanticCacheHit(
-                    entry_id=entry_id,
-                    response_json=dict(resp_json),
-                    similarity=1.0,
-                ),
-                [],
-            )
-        _L1_EXACT_CACHE.pop(l1_key, None)
-
     query_vec = await embed_text(prompt_text)
     vec_literal = _format_vector_literal(query_vec)
 
@@ -220,6 +202,67 @@ async def lookup_semantic_cache(
     return None, query_vec
 
 
+async def lookup_semantic_cache(
+    team_id: str,
+    model_bucket: str,
+    prompt_text: str,
+    threshold: float,
+    timeout_ms: float | None = None,
+) -> tuple[SemanticCacheHit | None, list[float]]:
+    """
+    Embed prompt_text and search pgvector for the closest unexpired cache entry
+    strictly isolated to `team_id` and `model_bucket`, with a fail-open latency ceiling.
+    Returns (hit_or_none, query_embedding) so misses can reuse the embedding on write.
+    """
+    p_hash = _prompt_hash(prompt_text)
+    l1_key = (team_id, model_bucket, p_hash)
+    l1_entry = _L1_EXACT_CACHE.get(l1_key)
+    if l1_entry is not None:
+        exp_mono, entry_id, resp_json = l1_entry
+        if time.monotonic() < exp_mono:
+            _schedule_cache_stat(team_id, hit=True)
+            return (
+                SemanticCacheHit(
+                    entry_id=entry_id,
+                    response_json=dict(resp_json),
+                    similarity=1.0,
+                ),
+                [],
+            )
+        _L1_EXACT_CACHE.pop(l1_key, None)
+
+    coro = _lookup_l2_pgvector(
+        team_id=team_id,
+        model_bucket=model_bucket,
+        prompt_text=prompt_text,
+        threshold=threshold,
+        l1_key=l1_key,
+    )
+
+    # Enforce strict fail-open latency cap once ONNX is loaded (or whenever explicitly overridden)
+    effective_timeout_ms = (
+        timeout_ms
+        if timeout_ms is not None
+        else (
+            get_settings().semantic_cache_lookup_timeout_ms
+            if is_embedding_model_loaded()
+            else 0.0
+        )
+    )
+    if effective_timeout_ms and effective_timeout_ms > 0:
+        try:
+            return await asyncio.wait_for(coro, timeout=effective_timeout_ms / 1000.0)
+        except TimeoutError:
+            logger.warning(
+                "Semantic cache lookup exceeded %.1fms ceiling (failing open to miss)",
+                effective_timeout_ms,
+            )
+            _schedule_cache_stat(team_id, hit=False, timed_out=True)
+            return None, []
+
+    return await coro
+
+
 async def _write_cache_entry_db(
     team_id: str,
     model_bucket: str,
@@ -269,6 +312,8 @@ def schedule_cache_store(
         "l1",
         dict(response_json),
     )
+    if not embedding:
+        return
     task = asyncio.create_task(
         _write_cache_entry_db(
             team_id=team_id,

@@ -31,6 +31,28 @@ from tomato_eval_worker.scorer import score_eval_output
 
 logger = logging.getLogger("tomato.eval_worker.runner")
 
+_eval_api_key_lock = asyncio.Lock()
+_cached_eval_api_key: str | None = None
+_eval_http_client: httpx.AsyncClient | None = None
+
+
+def get_eval_http_client() -> httpx.AsyncClient:
+    """Return a shared persistent HTTP connection pool for eval & shadow gateway calls."""
+    global _eval_http_client
+    if _eval_http_client is None or _eval_http_client.is_closed:
+        _eval_http_client = httpx.AsyncClient(
+            timeout=60.0,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+    return _eval_http_client
+
+
+async def close_eval_http_client() -> None:
+    global _eval_http_client
+    if _eval_http_client is not None and not _eval_http_client.is_closed:
+        await _eval_http_client.aclose()
+    _eval_http_client = None
+
 
 @dataclass
 class EvalCallResponse:
@@ -60,37 +82,45 @@ def _percentile(values: list[float], pct: float) -> float:
 
 
 async def _ensure_internal_eval_api_key() -> str:
-    """Provision or fetch a dedicated internal team + API key for eval runner gateway calls."""
-    async with get_session_factory()() as session:
-        team = (
-            await session.execute(select(Team).where(Team.name == "_tomato_eval_runner"))
-        ).scalar_one_or_none()
-        if team is None:
-            team = Team(
-                name="_tomato_eval_runner",
-                routing_policy="cheapest",
-                budget_inr=100_000.0,
-                token_budget=100_000_000,
-                cache_enabled=False,
-            )
-            session.add(team)
-            await session.flush()
+    """Provision or fetch a dedicated internal team + API key once under an async lock."""
+    global _cached_eval_api_key
+    if _cached_eval_api_key:
+        return _cached_eval_api_key
 
-        raw_key, key_prefix, key_hash = generate_api_key()
-        api_key = APIKey(
-            team_id=team.id,
-            name="eval-runner-session",
-            key_prefix=key_prefix,
-            key_hash=key_hash,
-            rpm_limit=600,
-            is_active=True,
-        )
-        session.add(api_key)
-        await session.commit()
-        await session.refresh(team)
-        await session.refresh(api_key)
-        await cache_key_context(get_redis(), key_hash, build_auth_context(team, api_key))
-        return raw_key
+    async with _eval_api_key_lock:
+        if _cached_eval_api_key:
+            return _cached_eval_api_key
+        async with get_session_factory()() as session:
+            team = (
+                await session.execute(select(Team).where(Team.name == "_tomato_eval_runner"))
+            ).scalar_one_or_none()
+            if team is None:
+                team = Team(
+                    name="_tomato_eval_runner",
+                    routing_policy="cheapest",
+                    budget_inr=100_000.0,
+                    token_budget=100_000_000,
+                    cache_enabled=False,
+                )
+                session.add(team)
+                await session.flush()
+
+            raw_key, key_prefix, key_hash = generate_api_key()
+            api_key = APIKey(
+                team_id=team.id,
+                name="eval-runner-session",
+                key_prefix=key_prefix,
+                key_hash=key_hash,
+                rpm_limit=600,
+                is_active=True,
+            )
+            session.add(api_key)
+            await session.commit()
+            await session.refresh(team)
+            await session.refresh(api_key)
+            await cache_key_context(get_redis(), key_hash, build_auth_context(team, api_key))
+            _cached_eval_api_key = raw_key
+            return raw_key
 
 
 class GatewayEvalInvoker:
@@ -141,12 +171,12 @@ class GatewayEvalInvoker:
                     timeout=60.0,
                 )
             else:
-                async with httpx.AsyncClient(timeout=60.0) as client:
-                    resp = await client.post(
-                        f"{self.gateway_url}/v1/chat/completions",
-                        headers=headers,
-                        json=body,
-                    )
+                client = get_eval_http_client()
+                resp = await client.post(
+                    f"{self.gateway_url}/v1/chat/completions",
+                    headers=headers,
+                    json=body,
+                )
         except httpx.HTTPError as exc:
             return EvalCallResponse(
                 output_text="",
@@ -205,7 +235,7 @@ class EvalRunner:
         group_name: str = GROUP_EVALS,
         consumer_name: str | None = None,
         invoker: EvalInvoker | None = None,
-        max_concurrency: int = 4,
+        max_concurrency: int = 6,
     ) -> None:
         self.stream_name = stream_name
         self.group_name = group_name

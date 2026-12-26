@@ -17,7 +17,7 @@ from tomato_shared.pricing import calculate_cost_inr
 from tomato_shared.redis_client import GROUP_SHADOW, STREAM_SHADOW, get_redis
 from tomato_shared.schemas import ShadowJobEvent
 
-from tomato_eval_worker.runner import _ensure_internal_eval_api_key
+from tomato_eval_worker.runner import _ensure_internal_eval_api_key, get_eval_http_client
 
 logger = logging.getLogger("tomato.eval_worker.shadow")
 
@@ -80,12 +80,12 @@ class GatewayShadowInvoker:
                     timeout=60.0,
                 )
             else:
-                async with httpx.AsyncClient(timeout=60.0) as client:
-                    resp = await client.post(
-                        f"{self.gateway_url}/v1/chat/completions",
-                        headers=headers,
-                        json=body,
-                    )
+                client = get_eval_http_client()
+                resp = await client.post(
+                    f"{self.gateway_url}/v1/chat/completions",
+                    headers=headers,
+                    json=body,
+                )
         except httpx.HTTPError as exc:
             return ShadowCallResult(
                 output_text="",
@@ -143,11 +143,13 @@ class ShadowConsumer:
         group_name: str = GROUP_SHADOW,
         consumer_name: str | None = None,
         invoker: ShadowInvoker | None = None,
+        max_concurrency: int = 4,
     ) -> None:
         self.stream_name = stream_name
         self.group_name = group_name
         self.consumer_name = consumer_name or f"shadow-worker-{socket.gethostname()}"
         self.invoker = invoker or GatewayShadowInvoker()
+        self.max_concurrency = max_concurrency
         self._group_ready = False
 
     async def ensure_group(self) -> None:
@@ -224,19 +226,29 @@ class ShadowConsumer:
         if not entries:
             return 0
 
-        processed = 0
-        for _stream, messages in entries:
-            for msg_id, fields in messages:
-                raw = fields.get("payload")
-                if raw:
-                    try:
-                        job = ShadowJobEvent.model_validate_json(raw)
+        sem = asyncio.Semaphore(self.max_concurrency)
+
+        async def _handle_message(msg_id: str, fields: dict[str, Any]) -> int:
+            raw = fields.get("payload")
+            count = 0
+            if raw:
+                try:
+                    job = ShadowJobEvent.model_validate_json(raw)
+                    async with sem:
                         await self.process_job(job)
-                        processed += 1
-                    except Exception:
-                        logger.exception("Shadow job %s failed", msg_id)
-                await redis.xack(self.stream_name, self.group_name, msg_id)
-        return processed
+                    count = 1
+                except Exception:
+                    logger.exception("Shadow job %s failed", msg_id)
+            await redis.xack(self.stream_name, self.group_name, msg_id)
+            return count
+
+        coros = [
+            _handle_message(msg_id, fields)
+            for _stream, messages in entries
+            for msg_id, fields in messages
+        ]
+        results = await asyncio.gather(*coros)
+        return sum(results)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         logger.info("ShadowConsumer started (stream=%s, group=%s)", self.stream_name, self.group_name)

@@ -1,4 +1,5 @@
 import json
+import uuid
 
 import httpx
 import pytest
@@ -234,6 +235,50 @@ async def test_anthropic_adapter_translation():
         assert stream_sess.response_text == "Namaste"
         assert stream_sess.prompt_tokens == 12
         assert stream_sess.completion_tokens == 4
+
+
+async def test_gemini_thought_signature_redis_cross_worker_recovery():
+    """Verify Gemini thought_signature survives L1 eviction across Gateway workers via Redis."""
+    from tomato_gateway.providers.openai_compat import (
+        _GEMINI_TOOL_EXTRA_CACHE,
+        _reattach_gemini_thought_signatures,
+        _remember_gemini_extra,
+        flush_gemini_extra_tasks,
+    )
+    from tomato_shared.redis_client import KEY_GEMINI_TC_PREFIX, get_redis
+
+    tc_id = f"call_gem_{uuid.uuid4().hex[:12]}"
+    extra = {"google": {"thought_signature": "sig_worker_1_abc123"}}
+    try:
+        _remember_gemini_extra(tc_id, extra)
+        await flush_gemini_extra_tasks()
+
+        # Simulate Turn 2 landing on a different Uvicorn worker (empty local L1 dict)
+        _GEMINI_TOOL_EXTRA_CACHE.pop(tc_id, None)
+        assert tc_id not in _GEMINI_TOOL_EXTRA_CACHE
+
+        patched = await _reattach_gemini_thought_signatures(
+            [
+                {"role": "user", "content": "Check ORD-1001"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {"name": "lookup_order", "arguments": '{"order_id":"ORD-1001"}'},
+                        }
+                    ],
+                },
+            ]
+        )
+        assert patched[1]["tool_calls"][0]["extra_content"] == extra
+        # Re-warmed L1 on the second worker
+        assert _GEMINI_TOOL_EXTRA_CACHE[tc_id] == extra
+    finally:
+        _GEMINI_TOOL_EXTRA_CACHE.pop(tc_id, None)
+        await get_redis().delete(f"{KEY_GEMINI_TC_PREFIX}{tc_id}")
 
 
 async def test_live_multi_provider_chat_streaming_and_tools():

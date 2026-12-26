@@ -65,6 +65,8 @@ async def lifespan(_app: FastAPI):
     api_key = await ensure_refund_agent_bootstrap()
     _runtime_agent = TomatoRefundAgent(api_key=api_key)
     yield
+    if _runtime_agent is not None:
+        await _runtime_agent.aclose()
     await close_redis()
     await close_db()
 

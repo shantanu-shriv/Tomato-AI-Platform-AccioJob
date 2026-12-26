@@ -11,7 +11,7 @@ from tomato_shared.database import get_session_factory
 from tomato_shared.models import utcnow
 from tomato_shared.pii import redact_messages
 from tomato_shared.pricing import MODEL_CATALOG, calculate_cost_inr
-from tomato_shared.prompts import render_prompt_template, resolve_prompt
+from tomato_shared.prompts import get_cached_prompt, render_prompt_template, resolve_prompt
 from tomato_shared.redis_client import get_redis
 from tomato_shared.schemas import ChatCompletionRequest, KeyAuthContext, TraceEvent
 
@@ -110,15 +110,22 @@ async def chat_completions(
 
     payload = body.model_dump(exclude_none=True)
 
-    # M6: Live zero-deploy Prompt Registry resolution when X-Tomato-Prompt is supplied
+    # M6: Live zero-deploy Prompt Registry resolution (Redis-first; DB session only on miss)
     if prompt_name:
-        async with get_session_factory()() as prompt_session:
-            resolved_prompt = await resolve_prompt(
-                name=prompt_name,
-                redis=get_redis(),
-                session=prompt_session,
-                version=requested_prompt_version,
-            )
+        redis_client = get_redis()
+        resolved_prompt = await get_cached_prompt(
+            redis=redis_client,
+            name=prompt_name,
+            version=requested_prompt_version,
+        )
+        if resolved_prompt is None:
+            async with get_session_factory()() as prompt_session:
+                resolved_prompt = await resolve_prompt(
+                    name=prompt_name,
+                    redis=redis_client,
+                    session=prompt_session,
+                    version=requested_prompt_version,
+                )
         if resolved_prompt is None:
             raise GatewayError(
                 status_code=404,
@@ -258,10 +265,10 @@ async def chat_completions(
             ab_assignment = select_ab_variant(active_ab, user_key=user_bucket_key)
 
     # M4: Per-team semantic cache lookup
-    cache_bypass = (request.headers.get("x-tomato-cache-bypass") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
+    cache_bypass = (
+        (request.headers.get("x-tomato-cache-bypass") or "").strip().lower()
+        in ("1", "true", "yes")
+        or (request.headers.get("x-tomato-cache") or "").strip().lower() == "bypass"
     )
     cache_eligible = is_cache_eligible(
         payload=payload,

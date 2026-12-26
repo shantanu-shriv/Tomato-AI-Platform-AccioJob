@@ -24,6 +24,7 @@ KEY_PROMPT_LIVE_PREFIX = "tomato:prompt:live:"
 KEY_CACHE_STATS_PREFIX = "tomato:cache:stats:"
 KEY_AB_TEAM_PREFIX = "tomato:ab:team:"
 KEY_AB_GLOBAL = "tomato:ab:global"
+KEY_GEMINI_TC_PREFIX = "tomato:gemini:tc:"
 
 _redis_client: Redis | None = None
 
