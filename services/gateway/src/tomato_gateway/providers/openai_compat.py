@@ -16,7 +16,9 @@ from tomato_gateway.providers.base import (
     ProviderCompletionResult,
     ProviderError,
     ProviderStreamSession,
+    build_provider_timeout,
     is_retryable_status,
+    parse_retry_after_seconds,
 )
 from tomato_gateway.providers.tokens import estimate_messages_tokens, estimate_text_tokens
 
@@ -259,12 +261,13 @@ class OpenAICompatAdapter(BaseProviderAdapter):
         body = await self._build_body(model, payload, stream=False)
         t0 = time.perf_counter()
 
+        req_timeout = build_provider_timeout(self.timeout_seconds)
         try:
             resp = await self.client.post(
                 url,
                 headers=self._headers(),
                 json=body,
-                timeout=self.timeout_seconds,
+                timeout=req_timeout,
             )
         except httpx.TimeoutException as exc:
             raise ProviderError(
@@ -303,7 +306,7 @@ class OpenAICompatAdapter(BaseProviderAdapter):
                         url,
                         headers=self._headers(),
                         json=body,
-                        timeout=self.timeout_seconds,
+                        timeout=req_timeout,
                     )
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 except httpx.HTTPError as exc:
@@ -321,6 +324,7 @@ class OpenAICompatAdapter(BaseProviderAdapter):
                 status_code=resp.status_code,
                 retryable=is_retryable_status(resp.status_code),
                 raw_body=resp.text[:1000],
+                retry_after_seconds=parse_retry_after_seconds(resp.headers),
             )
 
         data = resp.json()
@@ -384,13 +388,15 @@ class OpenAICompatAdapter(BaseProviderAdapter):
         body = await self._build_body(model, payload, stream=True)
         t0 = time.perf_counter()
 
+        req_timeout = build_provider_timeout(self.timeout_seconds)
+
         async def _open_stream(req_body: dict[str, Any]) -> httpx.Response:
             req = self.client.build_request(
                 "POST",
                 url,
                 headers=self._headers(),
                 json=req_body,
-                timeout=self.timeout_seconds,
+                timeout=req_timeout,
             )
             return await self.client.send(req, stream=True)
 
@@ -423,6 +429,7 @@ class OpenAICompatAdapter(BaseProviderAdapter):
             msg = _extract_error_message(resp)
             raw = resp.text[:1000]
             status_code = resp.status_code
+            retry_after = parse_retry_after_seconds(resp.headers)
             await resp.aclose()
             raise ProviderError(
                 provider=self.name,
@@ -430,6 +437,7 @@ class OpenAICompatAdapter(BaseProviderAdapter):
                 status_code=status_code,
                 retryable=is_retryable_status(status_code),
                 raw_body=raw,
+                retry_after_seconds=retry_after,
             )
 
         session = ProviderStreamSession(

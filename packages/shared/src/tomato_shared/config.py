@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     provider_timeout_seconds: float = Field(
         default=30.0, alias="PROVIDER_TIMEOUT_SECONDS"
     )
+    provider_total_timeout_seconds: float = Field(
+        default=45.0, alias="PROVIDER_TOTAL_TIMEOUT_SECONDS"
+    )
     provider_max_retries: int = Field(default=2, alias="PROVIDER_MAX_RETRIES")
     cb_failure_threshold: int = Field(default=5, alias="CB_FAILURE_THRESHOLD")
     cb_recovery_timeout_seconds: int = Field(

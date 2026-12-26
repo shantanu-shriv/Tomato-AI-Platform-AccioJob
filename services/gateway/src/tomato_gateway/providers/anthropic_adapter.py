@@ -11,7 +11,9 @@ from tomato_gateway.providers.base import (
     ProviderCompletionResult,
     ProviderError,
     ProviderStreamSession,
+    build_provider_timeout,
     is_retryable_status,
+    parse_retry_after_seconds,
 )
 from tomato_gateway.providers.tokens import estimate_messages_tokens, estimate_text_tokens
 
@@ -155,7 +157,7 @@ class AnthropicAdapter(BaseProviderAdapter):
                 url,
                 headers=self._headers(),
                 json=body,
-                timeout=self.timeout_seconds,
+                timeout=build_provider_timeout(self.timeout_seconds),
             )
         except httpx.TimeoutException as exc:
             raise ProviderError(self.name, f"Timeout calling anthropic: {exc}", 504, True) from exc
@@ -172,6 +174,7 @@ class AnthropicAdapter(BaseProviderAdapter):
                 status_code=resp.status_code,
                 retryable=is_retryable_status(resp.status_code),
                 raw_body=resp.text[:1000],
+                retry_after_seconds=parse_retry_after_seconds(resp.headers),
             )
 
         data = resp.json()
@@ -253,7 +256,7 @@ class AnthropicAdapter(BaseProviderAdapter):
                 url,
                 headers=self._headers(),
                 json=body,
-                timeout=self.timeout_seconds,
+                timeout=build_provider_timeout(self.timeout_seconds),
             )
             resp = await self.client.send(req, stream=True)
         except httpx.TimeoutException as exc:
@@ -267,9 +270,15 @@ class AnthropicAdapter(BaseProviderAdapter):
             await resp.aread()
             msg = resp.text[:400]
             status_code = resp.status_code
+            retry_after = parse_retry_after_seconds(resp.headers)
             await resp.aclose()
             raise ProviderError(
-                self.name, msg, status_code, is_retryable_status(status_code), resp.text[:1000]
+                self.name,
+                msg,
+                status_code,
+                is_retryable_status(status_code),
+                resp.text[:1000],
+                retry_after_seconds=retry_after,
             )
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"

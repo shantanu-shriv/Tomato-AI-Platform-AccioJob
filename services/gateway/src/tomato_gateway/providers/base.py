@@ -16,6 +16,7 @@ class ProviderError(Exception):
         status_code: int = 502,
         retryable: bool = True,
         raw_body: str | None = None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.provider = provider
@@ -23,6 +24,7 @@ class ProviderError(Exception):
         self.status_code = status_code
         self.retryable = retryable
         self.raw_body = raw_body
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass
@@ -93,3 +95,28 @@ class BaseProviderAdapter(ABC):
 
 def is_retryable_status(status_code: int) -> bool:
     return status_code in (408, 429) or status_code >= 500
+
+
+def parse_retry_after_seconds(headers: httpx.Headers | dict[str, str] | None) -> float | None:
+    """Parse numeric Retry-After header seconds if present and valid."""
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
+def build_provider_timeout(read_seconds: float) -> httpx.Timeout:
+    """Structured httpx timeout: fast 5s connect/pool failure while allowing full LLM read time."""
+    read = max(0.5, float(read_seconds))
+    return httpx.Timeout(
+        connect=min(5.0, read),
+        read=read,
+        write=min(15.0, read),
+        pool=min(5.0, read),
+    )

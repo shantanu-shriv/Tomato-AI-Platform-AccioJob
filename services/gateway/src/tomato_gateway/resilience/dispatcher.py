@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,9 +32,9 @@ def _should_retry_same_provider(exc: ProviderError, has_fallback: bool) -> bool:
     # Never retry 401/402/403 (auth/billing) on the same provider; fail over immediately.
     if exc.status_code in (401, 402, 403):
         return False
-    # If another healthy provider exists, skip waiting on 429 and fail over immediately;
-    # allow 1 fast retry on transient 5xx/timeout if no fallback or brief hiccup.
-    if has_fallback and exc.status_code == 429:
+    # If another healthy provider exists, fail over immediately on 429 or 408/504 timeouts
+    # instead of burning another full timeout window on a hanging/throttled provider.
+    if has_fallback and exc.status_code in (408, 429, 504):
         return False
     return exc.retryable
 
@@ -65,10 +66,14 @@ class ResilientDispatcher:
         registry: ProviderRegistry,
         circuit_breaker: CircuitBreakerManager,
         base_backoff_seconds: float = 0.15,
+        total_timeout_seconds: float | None = None,
+        max_retry_after_seconds: float = 3.0,
     ) -> None:
         self.registry = registry
         self.circuit_breaker = circuit_breaker
         self.base_backoff_seconds = base_backoff_seconds
+        self.total_timeout_seconds = total_timeout_seconds
+        self.max_retry_after_seconds = max_retry_after_seconds
 
     async def _build_candidate_chain(
         self,
@@ -151,9 +156,20 @@ class ResilientDispatcher:
         opened.sort(key=lambda item: item[0])
         return [spec for _, spec in opened]
 
-    async def _sleep_backoff(self, retry_index: int) -> None:
-        delay = self.base_backoff_seconds * (2**retry_index) + random.uniform(0.0, 0.05)
-        await asyncio.sleep(delay)
+    async def _sleep_backoff(
+        self,
+        retry_index: int,
+        retry_after_seconds: float | None = None,
+        remaining_budget: float | None = None,
+    ) -> None:
+        if retry_after_seconds is not None and retry_after_seconds >= 0:
+            delay = min(retry_after_seconds, self.max_retry_after_seconds)
+        else:
+            delay = self.base_backoff_seconds * (2**retry_index) + random.uniform(0.0, 0.05)
+        if remaining_budget is not None:
+            delay = min(delay, max(0.0, remaining_budget))
+        if delay > 0:
+            await asyncio.sleep(delay)
 
     async def dispatch(
         self,
@@ -166,6 +182,12 @@ class ResilientDispatcher:
         preferred_model: str | None = None,
     ) -> DispatchCompletionOutcome:
         settings = get_settings()
+        total_budget = (
+            self.total_timeout_seconds
+            if self.total_timeout_seconds is not None
+            else settings.provider_total_timeout_seconds
+        )
+        deadline = time.monotonic() + total_budget if total_budget and total_budget > 0 else None
         chaos_set = chaos_fail_providers or set()
         candidates = await self._build_candidate_chain(
             policy=policy,
@@ -202,9 +224,27 @@ class ResilientDispatcher:
 
             max_retries = 1 if has_fallback else settings.provider_max_retries
             for retry_i in range(max_retries + 1):
+                remaining = (deadline - time.monotonic()) if deadline is not None else None
+                if remaining is not None and remaining <= 0.05:
+                    last_error = ProviderError(
+                        provider=spec.provider,
+                        message=(
+                            f"Overall request deadline ({total_budget:.1f}s) exceeded "
+                            f"after {total_attempts} attempt(s)."
+                        ),
+                        status_code=504,
+                        retryable=False,
+                    )
+                    break
+
                 total_attempts += 1
                 try:
-                    result = await adapter.chat_completion(spec.model_id, payload)
+                    coro = adapter.chat_completion(spec.model_id, payload)
+                    result = (
+                        await asyncio.wait_for(coro, timeout=remaining)
+                        if remaining is not None
+                        else await coro
+                    )
                     await self.circuit_breaker.record_success(
                         spec.provider, latency_ms=result.provider_latency_ms
                     )
@@ -214,6 +254,21 @@ class ResilientDispatcher:
                         failed_providers=failed_providers,
                         attempts=total_attempts,
                     )
+                except TimeoutError:
+                    exc = ProviderError(
+                        provider=spec.provider,
+                        message=(
+                            f"Provider '{spec.provider}' exceeded overall request deadline "
+                            f"({total_budget:.1f}s)."
+                        ),
+                        status_code=504,
+                        retryable=False,
+                    )
+                    last_error = exc
+                    await self.circuit_breaker.record_failure(spec.provider)
+                    if spec.provider not in failed_providers:
+                        failed_providers.append(spec.provider)
+                    break
                 except ProviderError as exc:
                     last_error = exc
                     logger.warning(
@@ -224,8 +279,17 @@ class ResilientDispatcher:
                         exc.status_code,
                         exc.message[:200],
                     )
-                    if retry_i < max_retries and _should_retry_same_provider(exc, has_fallback):
-                        await self._sleep_backoff(retry_i)
+                    rem_after = (deadline - time.monotonic()) if deadline is not None else None
+                    if (
+                        retry_i < max_retries
+                        and _should_retry_same_provider(exc, has_fallback)
+                        and (rem_after is None or rem_after > 0.2)
+                    ):
+                        await self._sleep_backoff(
+                            retry_i,
+                            retry_after_seconds=exc.retry_after_seconds,
+                            remaining_budget=rem_after,
+                        )
                         continue
 
                     # Record failure in circuit breaker for upstream faults (not 400 client errors)
@@ -242,6 +306,9 @@ class ResilientDispatcher:
                         error_type="invalid_request_error",
                         code="provider_rejected_request",
                     ) from exc
+
+            if deadline is not None and (deadline - time.monotonic()) <= 0.05:
+                break
 
         status_code = (
             last_error.status_code
@@ -267,6 +334,12 @@ class ResilientDispatcher:
         preferred_model: str | None = None,
     ) -> DispatchStreamOutcome:
         settings = get_settings()
+        total_budget = (
+            self.total_timeout_seconds
+            if self.total_timeout_seconds is not None
+            else settings.provider_total_timeout_seconds
+        )
+        deadline = time.monotonic() + total_budget if total_budget and total_budget > 0 else None
         chaos_set = chaos_fail_providers or set()
         candidates = await self._build_candidate_chain(
             policy=policy,
@@ -302,9 +375,27 @@ class ResilientDispatcher:
 
             max_retries = 1 if has_fallback else settings.provider_max_retries
             for retry_i in range(max_retries + 1):
+                remaining = (deadline - time.monotonic()) if deadline is not None else None
+                if remaining is not None and remaining <= 0.05:
+                    last_error = ProviderError(
+                        provider=spec.provider,
+                        message=(
+                            f"Overall stream deadline ({total_budget:.1f}s) exceeded "
+                            f"after {total_attempts} attempt(s)."
+                        ),
+                        status_code=504,
+                        retryable=False,
+                    )
+                    break
+
                 total_attempts += 1
                 try:
-                    stream_session = await adapter.chat_completion_stream(spec.model_id, payload)
+                    coro = adapter.chat_completion_stream(spec.model_id, payload)
+                    stream_session = (
+                        await asyncio.wait_for(coro, timeout=remaining)
+                        if remaining is not None
+                        else await coro
+                    )
                     # Wrap chunk generator to record CB success & latency once stream completes
                     wrapped = self._wrap_stream_with_telemetry(stream_session)
                     stream_session.chunks = wrapped
@@ -314,6 +405,21 @@ class ResilientDispatcher:
                         failed_providers=failed_providers,
                         attempts=total_attempts,
                     )
+                except TimeoutError:
+                    exc = ProviderError(
+                        provider=spec.provider,
+                        message=(
+                            f"Streaming provider '{spec.provider}' exceeded overall deadline "
+                            f"({total_budget:.1f}s)."
+                        ),
+                        status_code=504,
+                        retryable=False,
+                    )
+                    last_error = exc
+                    await self.circuit_breaker.record_failure(spec.provider)
+                    if spec.provider not in failed_providers:
+                        failed_providers.append(spec.provider)
+                    break
                 except ProviderError as exc:
                     last_error = exc
                     logger.warning(
@@ -324,8 +430,17 @@ class ResilientDispatcher:
                         exc.status_code,
                         exc.message[:200],
                     )
-                    if retry_i < max_retries and _should_retry_same_provider(exc, has_fallback):
-                        await self._sleep_backoff(retry_i)
+                    rem_after = (deadline - time.monotonic()) if deadline is not None else None
+                    if (
+                        retry_i < max_retries
+                        and _should_retry_same_provider(exc, has_fallback)
+                        and (rem_after is None or rem_after > 0.2)
+                    ):
+                        await self._sleep_backoff(
+                            retry_i,
+                            retry_after_seconds=exc.retry_after_seconds,
+                            remaining_budget=rem_after,
+                        )
                         continue
 
                     if _should_failover(exc):
@@ -340,6 +455,9 @@ class ResilientDispatcher:
                         error_type="invalid_request_error",
                         code="provider_rejected_request",
                     ) from exc
+
+            if deadline is not None and (deadline - time.monotonic()) <= 0.05:
+                break
 
         status_code = (
             last_error.status_code

@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -263,6 +264,82 @@ async def test_chaos_isolation_and_per_route_policies():
                     await session.commit()
             await cb.reset("groq")
             await cb.reset("gemini")
+
+
+async def test_timeout_immediate_failover_deadline_retry_after_and_structured_timeout():
+    """Verify immediate failover on 504 timeout, overall deadline cap, Retry-After, and structured timeout."""
+    from tomato_gateway.errors import GatewayError
+    from tomato_gateway.providers.base import build_provider_timeout, parse_retry_after_seconds
+
+    # 1. Structured timeout keeps fast 5s connect while preserving full read budget
+    t = build_provider_timeout(30.0)
+    assert t.connect == 5.0
+    assert t.read == 30.0
+    assert parse_retry_after_seconds({"Retry-After": "1.5"}) == 1.5
+    assert parse_retry_after_seconds({"retry-after": "invalid"}) is None
+
+    # 2. 504 timeout fails over IMMEDIATELY when a healthy fallback exists (1 attempt on primary, 1 on backup)
+    settings = Settings(
+        GROQ_API_KEY="dummy_groq",
+        GEMINI_API_KEY="dummy_gemini",
+        OPENAI_API_KEY="",
+        ANTHROPIC_API_KEY="",
+        OPENROUTER_API_KEY="",
+        ENABLE_MOCK_PROVIDER=False,
+    )
+    registry = reset_provider_registry(settings=settings)
+    cb = CircuitBreakerManager(failure_threshold=5, recovery_timeout_seconds=10.0)
+    await cb.reset("groq")
+    await cb.reset("gemini")
+
+    primary = FailingAdapter("groq", status_code=504, fail_times=5)
+    backup = FailingAdapter("gemini", fail_times=0)
+    registry.register("groq", primary)
+    registry.register("gemini", backup)
+
+    dispatcher = ResilientDispatcher(registry, cb, base_backoff_seconds=0.01)
+    out = await dispatcher.dispatch(
+        policy="cheapest",
+        requested_model="auto",
+        payload={"messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert out.result.provider == "gemini"
+    assert out.fallback_used is True
+    assert primary.calls == 1
+    assert backup.calls == 1
+    assert out.attempts == 2
+
+    # 3. Overall request deadline stops hanging providers cleanly with HTTP 504
+    class HangingAdapter(BaseProviderAdapter):
+        def __init__(self, name: str) -> None:
+            super().__init__(client=get_http_client(), timeout_seconds=5.0)
+            self.name = name
+
+        async def chat_completion(self, model: str, payload: dict) -> ProviderCompletionResult:
+            await asyncio.sleep(2.0)
+            raise AssertionError("Should have been cut off by overall deadline")
+
+        async def chat_completion_stream(self, model: str, payload: dict) -> ProviderStreamSession:
+            await asyncio.sleep(2.0)
+            raise AssertionError("Should have been cut off by overall deadline")
+
+    registry.register("groq", HangingAdapter("groq"))
+    registry.register("gemini", HangingAdapter("gemini"))
+    bounded = ResilientDispatcher(
+        registry, cb, base_backoff_seconds=0.01, total_timeout_seconds=0.15
+    )
+    t0 = time.perf_counter()
+    with pytest.raises(GatewayError) as exc_info:
+        await bounded.dispatch(
+            policy="cheapest",
+            requested_model="auto",
+            payload={"messages": [{"role": "user", "content": "hi"}]},
+        )
+    elapsed = time.perf_counter() - t0
+    assert exc_info.value.status_code == 504
+    assert elapsed < 1.0
+    await cb.reset("groq")
+    await cb.reset("gemini")
 
 
 async def test_live_chaos_failover_across_all_eval_providers():
