@@ -342,6 +342,90 @@ async def test_timeout_immediate_failover_deadline_retry_after_and_structured_ti
     await cb.reset("gemini")
 
 
+async def test_404_capability_failover_and_midstream_circuit_breaker_failure():
+    """Verify 404/tool-capability 400 failover and mid-stream SSE error CB recording."""
+    settings = Settings(
+        GROQ_API_KEY="dummy_groq",
+        GEMINI_API_KEY="dummy_gemini",
+        OPENAI_API_KEY="",
+        ANTHROPIC_API_KEY="",
+        OPENROUTER_API_KEY="",
+        ENABLE_MOCK_PROVIDER=False,
+    )
+    registry = reset_provider_registry(settings=settings)
+    cb = CircuitBreakerManager(failure_threshold=2, recovery_timeout_seconds=10.0)
+    await cb.reset("groq")
+    await cb.reset("gemini")
+
+    # 1. HTTP 404 (retired model) fails over immediately in 1 attempt
+    retired = FailingAdapter("groq", status_code=404, fail_times=5)
+    backup = FailingAdapter("gemini", fail_times=0)
+    registry.register("groq", retired)
+    registry.register("gemini", backup)
+
+    dispatcher = ResilientDispatcher(registry, cb, base_backoff_seconds=0.01)
+    out_404 = await dispatcher.dispatch(
+        policy="cheapest",
+        requested_model="auto",
+        payload={"messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert out_404.result.provider == "gemini"
+    assert out_404.fallback_used is True
+    assert retired.calls == 1
+
+    # 2. Tool-capability 400 fails over immediately instead of returning 400
+    await cb.reset("groq")
+
+    class NoToolsAdapter(BaseProviderAdapter):
+        def __init__(self, name: str) -> None:
+            super().__init__(client=get_http_client(), timeout_seconds=5.0)
+            self.name = name
+            self.calls = 0
+
+        async def chat_completion(self, model: str, payload: dict) -> ProviderCompletionResult:
+            self.calls += 1
+            raise ProviderError(
+                provider=self.name,
+                message="No endpoints found that support tool use.",
+                status_code=400,
+                retryable=False,
+            )
+
+        async def chat_completion_stream(self, model: str, payload: dict) -> ProviderStreamSession:
+            async def _broken():
+                yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+                raise RuntimeError("upstream TCP reset")
+
+            return ProviderStreamSession(provider=self.name, model=model, chunks=_broken())
+
+    no_tools = NoToolsAdapter("groq")
+    registry.register("groq", no_tools)
+    out_cap = await dispatcher.dispatch(
+        policy="cheapest",
+        requested_model="auto",
+        payload={"messages": [{"role": "user", "content": "check order"}]},
+    )
+    assert out_cap.result.provider == "gemini"
+    assert out_cap.fallback_used is True
+    assert no_tools.calls == 1
+
+    # 3. Mid-stream SSE crash records CB failure and yields graceful error + [DONE]
+    await cb.reset("groq")
+    stream_out = await dispatcher.dispatch_stream(
+        policy="cheapest",
+        requested_model="auto",
+        payload={"messages": [{"role": "user", "content": "stream"}]},
+        pinned_provider="groq",
+    )
+    chunks = [line async for line in stream_out.session.chunks]
+    assert any("stream_interrupted" in c for c in chunks)
+    assert chunks[-1] == "data: [DONE]\n\n"
+    assert (await cb.get_snapshot("groq")).consecutive_failures == 1
+
+    await cb.reset("groq")
+    await cb.reset("gemini")
+
+
 async def test_live_chaos_failover_across_all_eval_providers():
     """
     Simulates the exact automated grading chaos test:

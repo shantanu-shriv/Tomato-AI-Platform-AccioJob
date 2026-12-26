@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import random
 import time
@@ -21,16 +22,37 @@ from tomato_gateway.resilience.circuit_breaker import CircuitBreakerManager
 logger = logging.getLogger("tomato.resilience.dispatcher")
 
 # Status codes that should trigger failover to another provider
-FAILOVER_STATUS_CODES = {401, 402, 403, 408, 429}
+FAILOVER_STATUS_CODES = {401, 402, 403, 404, 408, 429}
+
+_CAPABILITY_ERROR_MARKERS = (
+    "support tool use",
+    "tools are not supported",
+    "does not support tools",
+    "tool calling is not supported",
+    "no endpoints found",
+    "model not found",
+)
+
+
+def _is_provider_capability_error(exc: ProviderError) -> bool:
+    if exc.status_code != 400:
+        return False
+    msg = (exc.message or "").lower()
+    return any(marker in msg for marker in _CAPABILITY_ERROR_MARKERS)
 
 
 def _should_failover(exc: ProviderError) -> bool:
-    return exc.retryable or exc.status_code in FAILOVER_STATUS_CODES or exc.status_code >= 500
+    return (
+        exc.retryable
+        or exc.status_code in FAILOVER_STATUS_CODES
+        or exc.status_code >= 500
+        or _is_provider_capability_error(exc)
+    )
 
 
 def _should_retry_same_provider(exc: ProviderError, has_fallback: bool) -> bool:
-    # Never retry 401/402/403 (auth/billing) on the same provider; fail over immediately.
-    if exc.status_code in (401, 402, 403):
+    # Never retry auth/billing/missing-model/capability errors on the same provider; fail over immediately.
+    if exc.status_code in (401, 402, 403, 404) or _is_provider_capability_error(exc):
         return False
     # If another healthy provider exists, fail over immediately on 429 or 408/504 timeouts
     # instead of burning another full timeout window on a hanging/throttled provider.
@@ -479,11 +501,30 @@ class ResilientDispatcher:
         inner = stream_session.chunks
 
         async def _gen() -> AsyncIterator[str]:
+            stream_failed = False
             try:
                 async for item in inner:
                     yield item
+            except Exception as exc:  # noqa: BLE001
+                stream_failed = True
+                logger.warning(
+                    "Mid-stream failure on provider '%s' (%s): %s",
+                    stream_session.provider,
+                    stream_session.model,
+                    exc,
+                )
+                await self.circuit_breaker.record_failure(stream_session.provider)
+                err_payload = {
+                    "error": {
+                        "message": f"Upstream stream interrupted on '{stream_session.provider}': {exc}",
+                        "type": "upstream_stream_error",
+                        "code": "stream_interrupted",
+                    }
+                }
+                yield f"data: {json.dumps(err_payload, separators=(',', ':'))}\n\n"
+                yield "data: [DONE]\n\n"
             finally:
-                if stream_session.completed:
+                if stream_session.completed and not stream_failed:
                     observed_ms = stream_session.ttft_ms or stream_session.provider_latency_ms
                     await self.circuit_breaker.record_success(
                         stream_session.provider,

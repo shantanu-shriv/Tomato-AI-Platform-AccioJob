@@ -83,25 +83,29 @@ fi
 echo "[hf-entrypoint] Seeding database (idempotent)..."
 python /app/scripts/seed.py
 
-# 4. Launch backend microservices
-echo "[hf-entrypoint] Starting Gateway (:8000), Control Plane (:8001), Workers, Refund Agent (:8002), MCP Server (:8003)..."
-uvicorn tomato_gateway.main:app --host 127.0.0.1 --port 8000 --workers 2 --loop uvloop --http httptools &
-PIDS+=($!)
+# 4. Launch backend microservices with lightweight auto-restart supervision
+run_supervised() {
+    local svc_name="$1"
+    shift
+    (
+        trap 'exit 0' SIGTERM SIGINT
+        while true; do
+            "$@"
+            local rc=$?
+            echo "[hf-entrypoint] Service '${svc_name}' exited with code ${rc}; restarting in 2s..." >&2
+            sleep 2
+        done
+    ) &
+    PIDS+=($!)
+}
 
-uvicorn tomato_control_plane.main:app --host 127.0.0.1 --port 8001 --loop uvloop --http httptools &
-PIDS+=($!)
-
-python -m tomato_trace_worker.main &
-PIDS+=($!)
-
-python -m tomato_eval_worker.main &
-PIDS+=($!)
-
-uvicorn tomato_refund_agent.main:app --host 127.0.0.1 --port 8002 --loop uvloop --http httptools &
-PIDS+=($!)
-
-python -m tomato_mcp_server.server --transport streamable-http --host 127.0.0.1 --port 8003 &
-PIDS+=($!)
+echo "[hf-entrypoint] Starting supervised Gateway (:8000), Control Plane (:8001), Workers, Refund Agent (:8002), MCP Server (:8003)..."
+run_supervised "gateway" uvicorn tomato_gateway.main:app --host 127.0.0.1 --port 8000 --workers 2 --loop uvloop --http httptools
+run_supervised "control-plane" uvicorn tomato_control_plane.main:app --host 127.0.0.1 --port 8001 --loop uvloop --http httptools
+run_supervised "trace-worker" python -m tomato_trace_worker.main
+run_supervised "eval-worker" python -m tomato_eval_worker.main
+run_supervised "refund-agent" uvicorn tomato_refund_agent.main:app --host 127.0.0.1 --port 8002 --loop uvloop --http httptools
+run_supervised "mcp-server" python -m tomato_mcp_server.server --transport streamable-http --host 127.0.0.1 --port 8003
 
 # 5. Wait for Gateway and Control Plane health before opening public port 7860
 for _ in $(seq 1 60); do
