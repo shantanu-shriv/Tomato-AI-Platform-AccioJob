@@ -137,6 +137,8 @@ class TraceEvent(BaseModel):
     prompt_name: str | None = None
     prompt_version: int | None = None
     is_shadow: bool = False
+    ab_experiment_id: str | None = None
+    ab_variant: str | None = None
     request_preview: str | None = None
     response_preview: str | None = None
     tool_calls_count: int = 0
@@ -161,3 +163,17 @@ class ShadowJobEvent(BaseModel):
 
 class EvalJobEvent(BaseModel):
     run_id: str
+
+
+class ActiveABExperiment(BaseModel):
+    id: str
+    name: str
+    team_id: str | None = None
+    variant_a_name: str = "control"
+    variant_a_provider: str
+    variant_a_model: str
+    variant_b_name: str = "treatment"
+    variant_b_provider: str
+    variant_b_model: str
+    traffic_split_b: float = 0.5
+    sticky_by_user: bool = True

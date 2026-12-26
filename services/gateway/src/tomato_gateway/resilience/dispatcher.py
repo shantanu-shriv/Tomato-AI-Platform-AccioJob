@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tomato_shared.config import get_settings
-from tomato_shared.pricing import ModelSpec, rank_models_for_policy
+from tomato_shared.pricing import ModelSpec, find_model_spec, rank_models_for_policy
 
 from tomato_gateway.errors import GatewayError
 from tomato_gateway.providers import (
@@ -75,6 +75,8 @@ class ResilientDispatcher:
         policy: str,
         requested_model: str,
         pinned_provider: str | None = None,
+        preferred_provider: str | None = None,
+        preferred_model: str | None = None,
     ) -> list[ModelSpec]:
         enabled_providers = self.registry.provider_names()
         if not enabled_providers:
@@ -112,6 +114,26 @@ class ResilientDispatcher:
                 code="no_candidate_models",
             )
 
+        # A/B experiment preferred variant sits first while preserving full cross-provider fallback
+        if (
+            preferred_provider
+            and preferred_model
+            and not pinned_provider
+            and preferred_provider in enabled_providers
+        ):
+            spec = find_model_spec(preferred_model, preferred_provider) or ModelSpec(
+                provider=preferred_provider,
+                model_id=preferred_model,
+                input_usd_per_1m=0.25,
+                output_usd_per_1m=1.00,
+                quality_score=85,
+                baseline_latency_ms=400.0,
+            )
+            ranked = [
+                spec,
+                *[s for s in ranked if not (s.provider == spec.provider and s.model_id == spec.model_id)],
+            ]
+
         # Separate healthy/half-open providers from open-circuit providers
         healthy: list[ModelSpec] = []
         opened: list[tuple[float, ModelSpec]] = []
@@ -140,6 +162,8 @@ class ResilientDispatcher:
         payload: dict[str, Any],
         chaos_fail_providers: set[str] | None = None,
         pinned_provider: str | None = None,
+        preferred_provider: str | None = None,
+        preferred_model: str | None = None,
     ) -> DispatchCompletionOutcome:
         settings = get_settings()
         chaos_set = chaos_fail_providers or set()
@@ -147,6 +171,8 @@ class ResilientDispatcher:
             policy=policy,
             requested_model=requested_model,
             pinned_provider=pinned_provider,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
         )
 
         failed_providers: list[str] = []
@@ -237,6 +263,8 @@ class ResilientDispatcher:
         payload: dict[str, Any],
         chaos_fail_providers: set[str] | None = None,
         pinned_provider: str | None = None,
+        preferred_provider: str | None = None,
+        preferred_model: str | None = None,
     ) -> DispatchStreamOutcome:
         settings = get_settings()
         chaos_set = chaos_fail_providers or set()
@@ -244,6 +272,8 @@ class ResilientDispatcher:
             policy=policy,
             requested_model=requested_model,
             pinned_provider=pinned_provider,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
         )
 
         failed_providers: list[str] = []

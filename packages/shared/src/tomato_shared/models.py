@@ -162,6 +162,8 @@ class TraceRecord(Base):
     prompt_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     prompt_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_shadow: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ab_experiment_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    ab_variant: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     request_preview: Mapped[str | None] = mapped_column(Text, nullable=True)
     response_preview: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -350,3 +352,33 @@ class MockRefund(Base):
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="approved", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# ==========================================
+# Bonus: A/B Routing Experiments
+# ==========================================
+
+
+class ABExperiment(Base):
+    __tablename__ = "ab_experiments"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_uuid)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    team_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    variant_a_name: Mapped[str] = mapped_column(String(32), default="control", nullable=False)
+    variant_a_provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    variant_a_model: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    variant_b_name: Mapped[str] = mapped_column(String(32), default="treatment", nullable=False)
+    variant_b_provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    variant_b_model: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    traffic_split_b: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
+    sticky_by_user: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )

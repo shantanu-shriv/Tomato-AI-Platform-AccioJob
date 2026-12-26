@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from tomato_gateway.limits import flush_usage_background_tasks
 from tomato_gateway.main import app as gateway_app
 from tomato_gateway.providers import (
     BaseProviderAdapter,
@@ -254,6 +255,7 @@ async def test_chaos_isolation_and_per_route_policies():
             assert (await cb.get_snapshot("groq")).state == "closed"
             assert (await cb.get_snapshot("groq")).consecutive_failures == 0
         finally:
+            await flush_usage_background_tasks()
             async with get_session_factory()() as session:
                 team = await session.get(Team, team_id)
                 if team:
@@ -331,6 +333,7 @@ async def test_live_chaos_failover_across_all_eval_providers():
                             break
                 assert saw_done is True
         finally:
+            await flush_usage_background_tasks()
             async with get_session_factory()() as session:
                 team = await session.get(Team, team_id)
                 if team:

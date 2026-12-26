@@ -62,6 +62,9 @@ flowchart LR
 | **G1** | Admin UI for teams, keys, budgets, policies, prompts, evals, traces & agent | 7-view console at `http://localhost:8080/` |
 | **G2** | Load test: 50 concurrent streams, gateway overhead p95 < 50 ms | `scripts/load_test.py` — **p50 = 8.55 ms, p95 = 28.23 ms** (details below) |
 | **G3** | Shadow traffic to candidate model + comparison report | Non-blocking `tomato:shadow` sampler → `eval-worker` candidate replay → `GET /api/shadow/report` (latency Δ, cost savings %, ONNX semantic agreement) |
+| **Bonus 1** | MCP server over the platform (*"which team spent the most yesterday?"*) | Official `FastMCP` server (`services/mcp-server/`, `stdio` + Streamable HTTP on `:8003` / `/mcp`) with 10 tools & 2 resources |
+| **Bonus 2** | A/B routing with online metrics | Per-team/global `ab_experiments` with sticky user hashing, cache isolation, `X-Tomato-AB-Variant` headers, and live p50/p95/error/cost online metrics (`GET /api/ab/experiments/{id}/metrics`) |
+| **Bonus 3** | PII detection for Hindi text | Span-preserving Devanagari numeral (`०-९`) + Hindi/Hinglish context-label (`फ़ोन`, `मोबाइल`, `आधार`, `पैन`) redaction before outbound providers and in logs |
 
 ---
 
@@ -125,6 +128,34 @@ uv run python scripts/load_test.py --self-contained --concurrency 50 --total-req
 | **Semantic Cache Enabled** (L1 exact + `pgvector` HNSW + SSE hit replay) | 50 | **200 / 200 (100%)** | **217.68 streams/sec** | 25.49 ms | **48.13 ms** | 51.82 ms | **PASS (< 50 ms)** |
 
 *Environment: Local Windows 11 Docker Desktop (Postgres 16 + Redis 7), single Uvicorn worker; production Docker Compose runs `gateway` with `--workers 2` and Linux `uvloop`.*
+
+---
+
+## Bonus Features
+
+### 1. MCP Server over the Platform (`services/mcp-server/`)
+Built with the official `mcp` Python SDK (`FastMCP`), exposing 10 operational tools (`get_top_spending_teams`, `ask_platform`, `get_platform_observability`, `list_teams_and_budgets`, `get_provider_health`, `search_traces`, `list_prompts`, `promote_prompt`, `get_ab_experiment_metrics`, `get_eval_runs`) and 2 resources (`tomato://spend/yesterday`, `tomato://health`).
+
+- **Streamable HTTP (running in Docker Compose)**: `http://localhost:8003/mcp` (and `http://localhost:8080/mcp` via Nginx)
+- **Stdio (Claude Desktop / Cursor / Antigravity MCP config)**:
+  ```json
+  {
+    "mcpServers": {
+      "tomato-ai-platform": {
+        "command": "uv",
+        "args": ["run", "python", "-m", "tomato_mcp_server.server", "--transport", "stdio"]
+      }
+    }
+  }
+  ```
+
+### 2. A/B Routing with Online Metrics
+- Create experiments via `POST /api/ab/experiments` (or the **A/B Routing** tab in Admin UI) specifying Variant A & Variant B provider/model, traffic split (`0.0–1.0`), and sticky user hashing (`body.user`).
+- Gateway resolves active experiments from Redis (<1 ms), isolates semantic cache per variant, emits `X-Tomato-AB-Experiment` and `X-Tomato-AB-Variant`, and tags traces.
+- Inspect live online p50/p95 latency, error rate, ₹ cost, and automated recommendations via `GET /api/ab/experiments/{id}/metrics`.
+
+### 3. Hindi / Devanagari PII Detection
+- Detects and redacts Indian phone numbers (`+९१ ९८७६५४३२१०`, `फ़ोन नंबर: 98765 43210`), Aadhaar (`२३४५ ६७८९ ०१२३`), PAN (`पैन नंबर: abcde1234f`, `ABCDE१२३४F`), and emails inside Hindi/Devanagari and Hinglish customer messages while preserving surrounding Devanagari words and order IDs (`ORD-1001`).
 
 ---
 

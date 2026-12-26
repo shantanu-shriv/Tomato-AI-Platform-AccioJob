@@ -62,6 +62,19 @@ async def init_db() -> None:
                 """
             )
         )
+        # Idempotent schema upgrades for existing databases (A/B routing columns on traces)
+        await conn.execute(
+            text("ALTER TABLE traces ADD COLUMN IF NOT EXISTS ab_experiment_id VARCHAR(64)")
+        )
+        await conn.execute(
+            text("ALTER TABLE traces ADD COLUMN IF NOT EXISTS ab_variant VARCHAR(32)")
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_traces_ab_experiment_id "
+                "ON traces (ab_experiment_id)"
+            )
+        )
 
 
 async def close_db() -> None:

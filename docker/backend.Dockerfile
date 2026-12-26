@@ -15,6 +15,7 @@ COPY services/control-plane/pyproject.toml services/control-plane/pyproject.toml
 COPY services/trace-worker/pyproject.toml services/trace-worker/pyproject.toml
 COPY services/eval-worker/pyproject.toml services/eval-worker/pyproject.toml
 COPY services/refund-agent/pyproject.toml services/refund-agent/pyproject.toml
+COPY services/mcp-server/pyproject.toml services/mcp-server/pyproject.toml
 
 # Copy source code
 COPY packages ./packages

@@ -85,6 +85,12 @@ services:
     ports:
       - "8002:8002"
 
+  mcp-server:
+    <<: *backend-common
+    command: ["python", "-m", "tomato_mcp_server.server", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8003"]
+    ports:
+      - "8003:8003"
+
   edge:
     image: nginx:1.27-alpine
     ports:
@@ -96,6 +102,7 @@ services:
       - gateway
       - control-plane
       - refund-agent
+      - mcp-server
     restart: unless-stopped
 
 volumes:

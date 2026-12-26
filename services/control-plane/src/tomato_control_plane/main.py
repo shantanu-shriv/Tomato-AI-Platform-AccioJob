@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from tomato_shared import close_db, close_redis, get_settings, init_db
 
 from tomato_control_plane.routers import (
+    ab_experiments,
     cache,
     eval_hooks,
     evals,
@@ -40,6 +41,7 @@ app.include_router(observability.router)
 app.include_router(prompts.router)
 app.include_router(evals.router)
 app.include_router(shadow.router)
+app.include_router(ab_experiments.router)
 
 
 @app.get("/health")

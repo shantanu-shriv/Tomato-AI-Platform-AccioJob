@@ -66,6 +66,7 @@ function refreshActiveTab() {
   else if (activeTab === "prompts") loadPrompts();
   else if (activeTab === "evals") loadEvals();
   else if (activeTab === "shadow") loadShadowReport();
+  else if (activeTab === "ab") loadABExperiments();
   else if (activeTab === "traces") loadTraces();
   else if (activeTab === "agent") loadAgentPlayground();
 }
@@ -629,6 +630,133 @@ async function loadShadowReport() {
       : `<tr><td colspan="6" class="py-6 text-center text-slate-500">No shadow samples yet.</td></tr>`;
   } catch (err) {
     toast(`Failed loading shadow report: ${err.message}`, "error");
+  }
+}
+
+/* ==========================================
+   TAB 5B: A/B ROUTING & ONLINE METRICS
+   ========================================== */
+async function loadABExperiments() {
+  try {
+    const [exps, teams, catalog] = await Promise.all([
+      apiJson("/api/ab/experiments"),
+      apiJson("/api/teams"),
+      catalogCache ? Promise.resolve(catalogCache) : apiJson("/api/providers/catalog"),
+    ]);
+    catalogCache = catalog;
+
+    const tSel = document.getElementById("ab-team-select");
+    tSel.innerHTML =
+      `<option value="">All Teams (Global)</option>` +
+      teams.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
+
+    const enabledModels = (catalog.models || []).filter((m) => m.enabled);
+    const modelOpts = enabledModels
+      .map((m) => `<option value="${esc(m.provider)}::${esc(m.model_id)}">${esc(m.provider)} / ${esc(m.model_id)}</option>`)
+      .join("");
+    document.getElementById("ab-model-a").innerHTML = modelOpts;
+    document.getElementById("ab-model-b").innerHTML = modelOpts;
+    if (enabledModels.length > 1) document.getElementById("ab-model-b").selectedIndex = 1;
+
+    document.getElementById("ab-experiments-list").innerHTML = exps.length
+      ? exps
+          .map((item) => {
+            const e = item.experiment;
+            const rows = (item.variants || [])
+              .map(
+                (v) => `
+              <tr>
+                <td class="py-2 font-mono font-semibold text-white">${esc(v.variant)}</td>
+                <td class="py-2">${v.requests} (${v.traffic_share_pct}%)</td>
+                <td class="py-2">${(v.error_rate * 100).toFixed(1)}%</td>
+                <td class="py-2 font-mono">${v.p50_latency_ms} / ${v.p95_latency_ms} ms</td>
+                <td class="py-2 font-mono text-rose-300">₹${v.avg_cost_inr.toFixed(6)}</td>
+                <td class="py-2 text-right font-mono">₹${v.total_cost_inr.toFixed(5)}</td>
+              </tr>`
+              )
+              .join("");
+
+            return `
+            <div class="glass-card rounded-xl p-5 space-y-3 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-sm font-semibold text-white">${esc(e.name)} <span class="ml-2 text-[10px] px-2 py-0.5 rounded-full ${e.is_active ? "bg-emerald-500/20 text-emerald-300" : "bg-slate-700 text-slate-300"}">${e.is_active ? "ACTIVE" : "PAUSED"}</span></h3>
+                  <p class="text-[11px] text-slate-400">A (${e.variant_a.traffic_pct}%): <span class="font-mono">${esc(e.variant_a.provider)}/${esc(e.variant_a.model)}</span> · B (${e.variant_b.traffic_pct}%): <span class="font-mono">${esc(e.variant_b.provider)}/${esc(e.variant_b.model)}</span></p>
+                </div>
+                <div class="flex gap-2">
+                  <button onclick="toggleABActive('${e.id}', ${!e.is_active})" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">${e.is_active ? "Pause" : "Resume"}</button>
+                  <button onclick="deleteABExperiment('${e.id}')" class="px-2.5 py-1 rounded bg-red-950/80 hover:bg-red-900 text-red-200">Delete</button>
+                </div>
+              </div>
+              <p class="text-xs text-sky-300 bg-sky-500/10 border border-sky-500/20 rounded-lg px-3 py-2">${esc(item.recommendation)}</p>
+              <table class="w-full text-left text-xs">
+                <thead class="text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th class="py-1.5">Variant</th>
+                    <th class="py-1.5">Requests</th>
+                    <th class="py-1.5">Error Rate</th>
+                    <th class="py-1.5">p50 / p95</th>
+                    <th class="py-1.5">Avg Cost (₹)</th>
+                    <th class="py-1.5 text-right">Total Spend (₹)</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-800/60">${rows || '<tr><td colspan="6" class="py-4 text-center text-slate-500">No traffic recorded for this experiment yet.</td></tr>'}</tbody>
+              </table>
+            </div>`;
+          })
+          .join("")
+      : `<p class="text-xs text-slate-500">No A/B experiments configured yet.</p>`;
+  } catch (err) {
+    toast(`Failed loading A/B experiments: ${err.message}`, "error");
+  }
+}
+
+async function handleCreateAB(e) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const [pa, ma] = String(fd.get("model_a") || "").split("::");
+  const [pb, mb] = String(fd.get("model_b") || "").split("::");
+  try {
+    await apiJson("/api/ab/experiments", {
+      method: "POST",
+      body: JSON.stringify({
+        name: fd.get("name"),
+        team_id: fd.get("team_id") || null,
+        traffic_split_b: Number(fd.get("traffic_split_b") || 0.5),
+        variant_a_provider: pa,
+        variant_a_model: ma,
+        variant_b_provider: pb,
+        variant_b_model: mb,
+      }),
+    });
+    e.target.reset();
+    toast("A/B routing experiment launched!", "success");
+    loadABExperiments();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function toggleABActive(id, isActive) {
+  try {
+    await apiJson(`/api/ab/experiments/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ is_active: isActive }),
+    });
+    toast(isActive ? "Experiment resumed" : "Experiment paused", "success");
+    loadABExperiments();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function deleteABExperiment(id) {
+  try {
+    await apiJson(`/api/ab/experiments/${id}`, { method: "DELETE" });
+    toast("Experiment deleted", "success");
+    loadABExperiments();
+  } catch (err) {
+    toast(err.message, "error");
   }
 }
 

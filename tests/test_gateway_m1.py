@@ -4,6 +4,7 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from openai import APIError, AsyncOpenAI
+from tomato_gateway.limits import flush_usage_background_tasks
 from tomato_gateway.main import app as gateway_app
 from tomato_gateway.providers import (
     AnthropicAdapter,
@@ -56,6 +57,7 @@ async def _create_eval_key(client: AsyncClient) -> tuple[str, str]:
 
 
 async def _cleanup_team(team_id: str) -> None:
+    await flush_usage_background_tasks()
     async with get_session_factory()() as session:
         team = await session.get(Team, team_id)
         if team is not None:

@@ -54,6 +54,8 @@ def _event_to_record(event: TraceEvent) -> TraceRecord:
         prompt_name=event.prompt_name,
         prompt_version=event.prompt_version,
         is_shadow=event.is_shadow,
+        ab_experiment_id=event.ab_experiment_id,
+        ab_variant=event.ab_variant,
         request_preview=_safe_str(event.request_preview),
         response_preview=_safe_str(event.response_preview),
         tool_calls_count=event.tool_calls_count,

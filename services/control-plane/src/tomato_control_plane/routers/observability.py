@@ -50,6 +50,8 @@ def _trace_to_dict(t: TraceRecord, team_name: str | None = None) -> dict[str, An
         "prompt_name": t.prompt_name,
         "prompt_version": t.prompt_version,
         "is_shadow": t.is_shadow,
+        "ab_experiment_id": t.ab_experiment_id,
+        "ab_variant": t.ab_variant,
         "request_preview": t.request_preview,
         "response_preview": t.response_preview,
         "tool_calls_count": t.tool_calls_count,

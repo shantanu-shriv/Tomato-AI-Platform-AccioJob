@@ -90,6 +90,9 @@
         <button data-tab="shadow" onclick="switchTab('shadow')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
           Shadow Traffic
         </button>
+        <button data-tab="ab" onclick="switchTab('ab')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
+          A/B Routing
+        </button>
         <button data-tab="traces" onclick="switchTab('traces')" class="nav-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-transparent text-slate-300 hover:bg-slate-800/80 whitespace-nowrap">
           Traces Explorer
         </button>
@@ -250,6 +253,26 @@
             </table>
           </div>
         </div>
+      </section>
+
+      <!-- TAB 5B: A/B ROUTING (BONUS) -->
+      <section id="tab-ab" class="hidden space-y-6">
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-sm font-semibold text-white mb-4">Create A/B Routing Experiment (Online Metrics)</h2>
+          <form id="create-ab-form" onsubmit="handleCreateAB(event)" class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <input name="name" required placeholder="Experiment name (e.g. gemini-vs-openrouter)" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            <select id="ab-team-select" name="team_id" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white">
+              <option value="">All Teams (Global)</option>
+            </select>
+            <input name="traffic_split_b" type="number" step="0.05" min="0" max="1" value="0.5" placeholder="Variant B traffic share (0.5 = 50%)" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            <select id="ab-model-a" name="model_a" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white"></select>
+            <select id="ab-model-b" name="model_b" class="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white"></select>
+            <button type="submit" class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium">
+              + Launch A/B Experiment
+            </button>
+          </form>
+        </div>
+        <div id="ab-experiments-list" class="space-y-4"></div>
       </section>
 
       <!-- TAB 6: TRACES EXPLORER -->

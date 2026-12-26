@@ -34,9 +34,12 @@ from tomato_gateway.guardrails import (
 from tomato_gateway.limits import enforce_limits_preflight, record_usage
 from tomato_gateway.providers import get_provider_registry
 from tomato_gateway.resilience import (
+    ABAssignment,
     ResilientDispatcher,
     get_circuit_breaker,
     parse_chaos_fail_providers,
+    resolve_active_ab_experiment,
+    select_ab_variant,
 )
 from tomato_gateway.shadow import publish_shadow_async
 from tomato_gateway.tracing import (
@@ -246,6 +249,14 @@ async def chat_completions(
     pinned_provider = (request.headers.get("x-tomato-provider") or "").strip().lower() or None
     chaos_fail_providers = parse_chaos_fail_providers(request.headers.get("x-tomato-chaos"))
 
+    # Bonus: A/B Routing experiment assignment (skipped if explicit provider pinned or shadow call)
+    ab_assignment: ABAssignment | None = None
+    if not pinned_provider and not is_shadow_req:
+        active_ab = await resolve_active_ab_experiment(auth_ctx.team_id)
+        if active_ab is not None:
+            user_bucket_key = body.user or request.headers.get("x-tomato-user-id")
+            ab_assignment = select_ab_variant(active_ab, user_key=user_bucket_key)
+
     # M4: Per-team semantic cache lookup
     cache_bypass = (request.headers.get("x-tomato-cache-bypass") or "").strip().lower() in (
         "1",
@@ -274,6 +285,10 @@ async def chat_completions(
             )
             if prompt_name and prompt_version is not None:
                 cache_model_bucket = f"{cache_model_bucket}:p:{prompt_name}@{prompt_version}"[:128]
+            if ab_assignment is not None:
+                cache_model_bucket = (
+                    f"{cache_model_bucket}:ab:{ab_assignment.experiment_id[:8]}:{ab_assignment.variant_name}"
+                )[:128]
             cache_hit, cache_embedding = await lookup_semantic_cache(
                 team_id=auth_ctx.team_id,
                 model_bucket=cache_model_bucket,
@@ -308,6 +323,8 @@ async def chat_completions(
                         pii_redacted_types=pii_types,
                         prompt_name=prompt_name,
                         prompt_version=prompt_version,
+                        ab_experiment_id=ab_assignment.experiment_id if ab_assignment else None,
+                        ab_variant=ab_assignment.variant_name if ab_assignment else None,
                         request_preview=safe_req_preview,
                         response_preview=_extract_cached_preview(cache_hit.response_json),
                     )
@@ -337,6 +354,9 @@ async def chat_completions(
                     hit_headers["X-Tomato-Prompt-Name"] = prompt_name
                     if prompt_version is not None:
                         hit_headers["X-Tomato-Prompt-Version"] = str(prompt_version)
+                if ab_assignment is not None:
+                    hit_headers["X-Tomato-AB-Experiment"] = ab_assignment.experiment_name
+                    hit_headers["X-Tomato-AB-Variant"] = ab_assignment.variant_name
 
                 if body.stream:
                     hit_headers.update(
@@ -366,6 +386,8 @@ async def chat_completions(
                 payload=payload,
                 chaos_fail_providers=chaos_fail_providers,
                 pinned_provider=pinned_provider,
+                preferred_provider=ab_assignment.provider if ab_assignment else None,
+                preferred_model=ab_assignment.model if ab_assignment else None,
             )
         except GatewayError as exc:
             elapsed = round((time.perf_counter() - req_start) * 1000.0, 2)
@@ -446,6 +468,8 @@ async def chat_completions(
                         prompt_name=prompt_name,
                         prompt_version=prompt_version,
                         is_shadow=is_shadow_req,
+                        ab_experiment_id=ab_assignment.experiment_id if ab_assignment else None,
+                        ab_variant=ab_assignment.variant_name if ab_assignment else None,
                         request_preview=safe_req_preview,
                         response_preview=make_safe_preview(stream_session.response_text),
                         tool_calls_count=stream_session.tool_calls_count,
@@ -532,6 +556,9 @@ async def chat_completions(
                 headers["X-Tomato-Prompt-Version"] = str(prompt_version)
         if outcome.failed_providers:
             headers["X-Tomato-Failed-Providers"] = ",".join(outcome.failed_providers)
+        if ab_assignment is not None:
+            headers["X-Tomato-AB-Experiment"] = ab_assignment.experiment_name
+            headers["X-Tomato-AB-Variant"] = ab_assignment.variant_name
         return StreamingResponse(
             _stream_with_accounting(),
             media_type="text/event-stream",
@@ -545,6 +572,8 @@ async def chat_completions(
             payload=payload,
             chaos_fail_providers=chaos_fail_providers,
             pinned_provider=pinned_provider,
+            preferred_provider=ab_assignment.provider if ab_assignment else None,
+            preferred_model=ab_assignment.model if ab_assignment else None,
         )
     except GatewayError as exc:
         elapsed = round((time.perf_counter() - req_start) * 1000.0, 2)
@@ -772,6 +801,8 @@ async def chat_completions(
             prompt_name=prompt_name,
             prompt_version=prompt_version,
             is_shadow=is_shadow_req,
+            ab_experiment_id=ab_assignment.experiment_id if ab_assignment else None,
+            ab_variant=ab_assignment.variant_name if ab_assignment else None,
             request_preview=safe_req_preview,
             response_preview=make_safe_preview(result.response_text),
             tool_calls_count=result.tool_calls_count,
@@ -828,6 +859,9 @@ async def chat_completions(
             headers["X-Tomato-Repair-Succeeded"] = "true" if repair_succeeded else "false"
     if failed_providers:
         headers["X-Tomato-Failed-Providers"] = ",".join(failed_providers)
+    if ab_assignment is not None:
+        headers["X-Tomato-AB-Experiment"] = ab_assignment.experiment_name
+        headers["X-Tomato-AB-Variant"] = ab_assignment.variant_name
     if shadow_sampled:
         headers["X-Tomato-Shadow-Sampled"] = "true"
     return JSONResponse(content=result.response_json, headers=headers)

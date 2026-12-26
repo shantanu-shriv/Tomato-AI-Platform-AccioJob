@@ -10,6 +10,7 @@ dependencies = [
     "tomato-trace-worker",
     "tomato-eval-worker",
     "tomato-refund-agent",
+    "tomato-mcp-server",
 ]
 
 [dependency-groups]
@@ -29,6 +30,7 @@ members = [
     "services/trace-worker",
     "services/eval-worker",
     "services/refund-agent",
+    "services/mcp-server",
 ]
 
 [tool.uv.sources]
@@ -38,6 +40,7 @@ tomato-control-plane = { workspace = true }
 tomato-trace-worker = { workspace = true }
 tomato-eval-worker = { workspace = true }
 tomato-refund-agent = { workspace = true }
+tomato-mcp-server = { workspace = true }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
