@@ -17,7 +17,7 @@ flowchart LR
         MCPClient["AI Assistants (MCP Client)"]
     end
 
-    Edge["Nginx Edge (:8080)<br/>SSE proxy_buffering off"]
+    Edge["Nginx Edge (:8080) - SSE proxy_buffering off"]
 
     Teams -->|"/v1/chat/completions"| Edge
     EvalSuite -->|"/api/eval/* & /v1/*"| Edge
@@ -25,11 +25,11 @@ flowchart LR
     MCPClient -->|"/mcp"| Edge
 
     subgraph Core["Application Services"]
-        GW["Gateway Data Plane (:8000)<br/>FastAPI + uvloop (2 workers)"]
-        CP["Control Plane API (:8001)<br/>FastAPI"]
-        Agent["Refund Agent (:8002)<br/>OpenAI SDK + 5 Tools"]
-        MCP["MCP Server (:8003)<br/>MCPServer v2 (HTTP & stdio)"]
-        UI["Admin UI<br/>8-View Console (Static)"]
+        GW["Gateway Data Plane (:8000) - FastAPI + uvloop"]
+        CP["Control Plane API (:8001) - FastAPI"]
+        Agent["Refund Agent (:8002) - OpenAI SDK + 5 Tools"]
+        MCP["MCP Server (:8003) - MCPServer v2 (HTTP & stdio)"]
+        UI["Admin UI - 8-View Console (Static)"]
     end
 
     Edge -->|"/v1/*"| GW
@@ -41,13 +41,13 @@ flowchart LR
     Agent -->|"All LLM calls via Gateway"| GW
 
     subgraph Data["State, Cache & Queues"]
-        Redis["Redis 7 (:6379)<br/>Hot Cache · Lua Limits · CB · Streams"]
-        PG["PostgreSQL 16 + pgvector (:5432)<br/>Control Plane · HNSW Cache · Traces · Orders"]
+        Redis["Redis 7 (:6379) - Hot Cache, Lua Limits, CB, Streams"]
+        PG["PostgreSQL 16 + pgvector (:5432) - Control Plane, HNSW Cache, Traces, Orders"]
     end
 
     subgraph Workers["Async Background Workers"]
-        TW["trace-worker<br/>Batch Trace Persister"]
-        EW["eval-worker<br/>2x2 Evals & Shadow Replay"]
+        TW["trace-worker - Batch Trace Persister"]
+        EW["eval-worker - 2x2 Evals & Shadow Replay"]
     end
 
     subgraph Providers["External LLM Providers"]
@@ -112,7 +112,7 @@ sequenceDiagram
             G-->>C: Return JSON or SSE replay (X-Tomato-Cache: HIT)
         end
     end
-    G->>R: Read Circuit Breaker states + EWMA latencies; rank candidate providers by policy
+    G->>R: Read Circuit Breaker states + EWMA latencies and rank candidate providers by policy
     loop ResilientDispatcher (per-request X-Tomato-Chaos + retries/backoff + stream-safe failover)
         G->>L: Forward PII-redacted request (stream or sync)
         L-->>G: Response + exact provider usage tokens
@@ -122,8 +122,8 @@ sequenceDiagram
     end
     G->>R: Immediate INR & token deduction + EWMA/CB update
     G-->>C: Stream/Return OpenAI-compatible response
-    G--)R: Fire-and-forget XADD tomato:traces (PII-redacted) & sampled tomato:shadow
-    G--)P: Async background sync of Team spent_inr/tokens_used + cache write
+    G-->>R: Fire-and-forget XADD tomato:traces (PII-redacted) & sampled tomato:shadow
+    G-->>P: Async background sync of Team spent_inr/tokens_used + cache write
     R-->>W: Consumer groups drain traces, evals, and shadow replays asynchronously
 ```
 
