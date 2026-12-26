@@ -1,3 +1,13 @@
+---
+title: Tomato AI Platform
+emoji: 🍅
+colorFrom: red
+colorTo: pink
+sdk: docker
+app_port: 7860
+short_description: OpenAI-compatible AI Gateway, Control Plane, Evals, Tracing & Refund Agent
+---
+
 # Tomato Internal AI Platform
 
 An internal OpenAI-compatible AI platform built for Tomato's 40 product teams: multi-provider gateway, policy routing & resilience, atomic budgets & rate limits, per-team semantic caching, English + Hindi/Devanagari PII & topic guardrails, versioned prompt registry with zero-deploy promotion, 2×2 background evals, non-blocking async tracing, shadow traffic comparison, A/B routing with online metrics, an MCP server over platform analytics, an 8-view Admin UI, and a live **Refund-Resolution Reference Agent**.
@@ -66,6 +76,13 @@ uv run python scripts/seed.py
 - **Control Plane OpenAPI Docs**: `http://localhost:8001/docs`
 - **Refund Agent OpenAPI Docs**: `http://localhost:8002/docs`
 - **MCP Server (Streamable HTTP)**: `http://localhost:8080/mcp` (or `http://localhost:8003/mcp`)
+
+### Deploy Online (Hugging Face Spaces — Docker SDK)
+This repo includes a root [`Dockerfile`](Dockerfile), [`infra/hf/entrypoint.sh`](infra/hf/entrypoint.sh), and [`infra/hf/nginx.hf.conf`](infra/hf/nginx.hf.conf) built specifically for **Hugging Face Spaces** (non-root UID 1000, port `7860`, embedded PostgreSQL 16 + `pgvector` + Redis 7 + all 6 services + Nginx Admin UI, with automatic `/data` persistence when HF Persistent Storage is attached):
+1. Create a new Space on Hugging Face (`SDK: Docker`, template: `Blank`).
+2. Under **Settings → Variables and secrets**, add at least two provider keys as **Secrets** (e.g., `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) and optionally enable **Persistent Storage** (mounted at `/data`).
+3. Push this repository directly to the Space's Git URL (`git remote add hf https://huggingface.co/spaces/<username>/<space-name> && git push hf main`).
+4. Once running, the live Space URL exposes the exact same contract: `/` (Admin UI), `/v1/chat/completions`, `/api/eval/team`, `/api/eval/providers`, `/agent/*`, and `/mcp`.
 
 ---
 

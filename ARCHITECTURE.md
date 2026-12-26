@@ -373,3 +373,43 @@ Defined centrally in [`packages/shared/src/tomato_shared/redis_client.py`](packa
 | **Stream-Safe Failover** | Failover across providers before the first SSE content chunk is yielded; emit error event if upstream drops mid-stream | Buffering entire response before streaming | Preserves true low time-to-first-token (TTFT) for streaming clients while recovering transparently from HTTP 429, 5xx, timeouts, and empty-stream failures. |
 | **Provider Tool-Call Compatibility (Gemini 3.5)** | Bounded in-memory `_GEMINI_TOOL_EXTRA_CACHE` re-attaching Gemini's `thought_signature` on multi-turn tool calls | Requiring clients to pass provider-specific fields | Keeps the gateway strictly OpenAI-compatible so unmodified clients (like the official `openai` Python SDK in `refund-agent`) work seamlessly across Gemini, OpenRouter, Groq, OpenAI, and Anthropic. Trade-off: cache is process-local (acceptable since multi-turn tool calls within a single agent run hit within seconds; in multi-node prod, move to short-TTL Redis). |
 | **PII Redaction Scope** | Deterministic regex + Devanagari digit normalization (`०-९`) + Hindi/Hinglish context rules before outbound LLM calls AND before trace publishing | LLM-based PII classifier | Sub-millisecond deterministic execution on the hot path with zero external latency, zero leakage to third-party models, and explicit protection against false positives on order IDs (`ORD-1001`). Trade-off: pattern-based detection can miss unstructured free-text personal identifiers that a heavier NER model might catch. |
+
+---
+
+## 6. Operational Deep-Dive & 10× Scaling Analysis
+
+### 6.1 Where the Hot Path Ends
+In [`services/gateway/src/tomato_gateway/routers/chat.py`](services/gateway/src/tomato_gateway/routers/chat.py), the synchronous hot path strictly covers:
+1. Nginx (`proxy_buffering off`) → Redis auth lookup → optional live prompt template render
+2. Single atomic Redis Lua pre-flight check (sliding-window RPM + ₹ & token budgets)
+3. Blocked-topics check (`400`) + English/Hindi PII redaction
+4. Sticky A/B variant resolution → semantic cache lookup (when eligible)
+5. `ResilientDispatcher` upstream call/stream → optional 1 JSON-schema repair retry → immediate Redis budget deduction
+6. HTTP JSON response or final SSE `[DONE]` chunk delivered to the client
+
+**The hot path ends immediately upon returning the response.** Tracing (`XADD tomato:traces` → `trace-worker`), sampled shadow traffic (`XADD tomato:shadow` → `eval-worker`), Postgres `teams.spent_inr` persistence, semantic cache inserts, and hit-count increments all execute off the hot path via background `asyncio.Task`s and Redis Streams.
+
+### 6.2 Circuit Breaker Lifecycle (`CLOSED` → `OPEN` → `HALF_OPEN`)
+Implemented in [`circuit_breaker.py`](services/gateway/src/tomato_gateway/resilience/circuit_breaker.py) and [`dispatcher.py`](services/gateway/src/tomato_gateway/resilience/dispatcher.py), backed by Redis (`tomato:cb:<provider>`) with a 1-second in-process L1 mirror:
+- **Opening**: Retryable/failover errors (`401/402/403/408/429/5xx`/timeout) increment `consecutive_failures`. Reaching `CB_FAILURE_THRESHOLD` (default **`5`**) stamps `opened_at` and flips state to **`open`**, causing `_build_candidate_chain` to skip that provider for healthy fallbacks (if *all* providers are `open`, the oldest-opened provider is probed as a last-resort safety valve).
+- **Half-Open Recovery**: After `CB_RECOVERY_TIMEOUT_SECONDS` (default **`30s`**), `_compute_state()` automatically transitions to **`half_open`** and allows a probe request.
+- **Closing / Re-opening**: A successful probe calls `record_success()`, deleting the Redis key, resetting failures to `0`, updating EWMA latency (`α = 0.3`), and returning to **`closed`**. A failed probe stamps a fresh `opened_at` and re-opens for another 30s.
+- **Chaos Isolation**: `X-Tomato-Chaos: fail-provider=<name>` fails over per-request *before* invoking `record_failure()`, preventing chaos tests from poisoning shared circuit breakers.
+
+### 6.3 Preventing Wrong Answers from the Semantic Cache
+Seven layered guards in [`semantic.py`](services/gateway/src/tomato_gateway/cache/semantic.py) prevent cross-tenant leaks, stale results, and false semantic hits:
+1. **Tenant isolation**: Every L1 lookup and `pgvector` query enforces `WHERE team_id = :team_id`.
+2. **Composite `model_bucket`**: Scoped by policy/model + pinned provider + `sha256(response_format)[:8]` + A/B variant.
+3. **Full conversation canonicalization**: Embeds every message role (`system`, `user`, `assistant`), so promoted prompt versions or multi-turn histories do not collide.
+4. **Stateful & stochastic bypass (`is_cache_eligible`)**: Automatically skips cache when `tools` / `tool_calls` / `role == "tool"` are present, `temperature > 0.8`, chaos mode is active, or `X-Tomato-Cache: bypass` is sent.
+5. **High similarity threshold + strict L1 cap**: Default cosine threshold **`0.92`** (per-team configurable up to `1.0`); in-memory L1 only mirrors near-exact matches (`≥ 0.999`) for max **5s**.
+6. **Strict TTL + invalidation**: Every query enforces `AND expires_at > NOW()` (per-team TTL, default `3600s`) plus `DELETE /api/cache`.
+7. **PII-redacted before caching**: Redaction runs prior to lookup/insert so raw customer PII is never stored or replayed.
+
+### 6.4 What Breaks First at 10× Traffic (~500 Concurrent Streams / ~2,000 req/s)
+1. **First — CPU-bound local ONNX embeddings (`fastembed`) inside Gateway workers on cache misses**: Even at 50 streams, pure hot path p95 is **28.23 ms** vs **48.13 ms** with semantic cache enabled. At 10× misses, ONNX CPU thread contention saturates Gateway workers first.
+   - *Mitigation*: Extract embeddings into a horizontally-scaled GPU/ONNX service (e.g., Text Embeddings Inference) with a strict 20–25 ms fail-open timeout to cache miss.
+2. **Second — Single PostgreSQL node (`pgvector` HNSW + `traces` inserts + `percentile_cont` dashboard scans + per-request `spent_inr` writes)**:
+   - *Mitigation*: Point `trace-worker` at ClickHouse (or daily-partitioned Postgres + read replica), offload `semantic_cache` to sharded Qdrant, and batch-flush `teams.spent_inr` from Redis periodically instead of per request.
+3. **Third — Upstream LLM provider RPM/TPM quotas & process-local caches**: Provider `429`s trigger faster failovers (mitigate with multi-key provider pools), and process-local `_GEMINI_TOOL_EXTRA_CACHE` should move to short-TTL Redis when scaling Gateway horizontally across pods.
+4. **Fourth — `trace-worker` consumer lag**: Redis Streams absorb traffic spikes without degrading Gateway latency; scale horizontally by adding replicas to the existing `trace-workers` consumer group.
