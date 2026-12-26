@@ -5,10 +5,13 @@ colorFrom: red
 colorTo: pink
 sdk: docker
 app_port: 7860
-short_description: OpenAI-compatible AI Gateway, Control Plane, Evals, Tracing & Refund Agent
+short_description: OpenAI-compatible AI Gateway, Control Plane & Refund Agent
 ---
 
 # Tomato Internal AI Platform
+
+**Live Demo (Hugging Face Space):** https://shantanu007-tomato-ai-platform-acciojob.hf.space  
+**Space Repo:** https://huggingface.co/spaces/shantanu007/Tomato-AI-Platform-AccioJob
 
 An internal OpenAI-compatible AI platform built for Tomato's 40 product teams: multi-provider gateway, policy routing & resilience, atomic budgets & rate limits, per-team semantic caching, English + Hindi/Devanagari PII & topic guardrails, versioned prompt registry with zero-deploy promotion, 2×2 background evals, non-blocking async tracing, shadow traffic comparison, A/B routing with online metrics, an MCP server over platform analytics, an 8-view Admin UI, and a live **Refund-Resolution Reference Agent**.
 
