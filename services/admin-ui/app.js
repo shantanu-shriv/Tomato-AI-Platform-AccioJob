@@ -230,6 +230,7 @@ async function loadTeams() {
                     <option value="fastest" ${t.routing_policy === "fastest" ? "selected" : ""}>fastest</option>
                     <option value="best_quality" ${t.routing_policy === "best_quality" ? "selected" : ""}>best_quality</option>
                   </select>
+                  <button onclick="renameTeam('${t.id}', '${esc(t.name)}')" class="text-[11px] px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">Rename</button>
                   <button onclick="issueNewKey('${t.id}')" class="text-[11px] px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">+ Key</button>
                   <button onclick="resetBudget('${t.id}')" class="text-[11px] px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300">Reset ₹</button>
                 </div>
@@ -284,6 +285,21 @@ async function handleCreateTeam(e) {
     }
     e.target.reset();
     toast(`Created team '${res.name}'`, "success");
+    loadTeams();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function renameTeam(teamId, currentName) {
+  const next = window.prompt("Enter new team name:", currentName);
+  if (!next || next.trim() === currentName) return;
+  try {
+    await apiJson(`/api/teams/${teamId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: next.trim() }),
+    });
+    toast(`Renamed team to '${next.trim()}'`, "success");
     loadTeams();
   } catch (err) {
     toast(err.message, "error");

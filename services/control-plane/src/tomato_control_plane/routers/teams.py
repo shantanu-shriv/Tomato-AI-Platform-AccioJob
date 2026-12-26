@@ -47,6 +47,7 @@ class TeamCreateRequest(BaseModel):
 
 
 class TeamUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
     routing_policy: RoutingPolicyType | None = None
     budget_inr: float | None = Field(default=None, ge=0.0)
     token_budget: int | None = Field(default=None, ge=0)
@@ -280,6 +281,15 @@ async def update_team(
         raise HTTPException(status_code=404, detail="Team not found")
 
     updates = payload.model_dump(exclude_unset=True)
+    if "name" in updates and updates["name"] != team.name:
+        dup = (
+            await session.execute(select(Team).where(Team.name == updates["name"]))
+        ).scalar_one_or_none()
+        if dup is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Team '{updates['name']}' already exists",
+            )
     for field, value in updates.items():
         setattr(team, field, value)
 
