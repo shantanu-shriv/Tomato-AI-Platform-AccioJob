@@ -79,7 +79,7 @@ class Settings(BaseSettings):
         default=3600, alias="SEMANTIC_CACHE_DEFAULT_TTL_SECONDS"
     )
     semantic_cache_lookup_timeout_ms: float = Field(
-        default=80.0, alias="SEMANTIC_CACHE_LOOKUP_TIMEOUT_MS"
+        default=300.0, alias="SEMANTIC_CACHE_LOOKUP_TIMEOUT_MS"
     )
     embedding_model_name: str = Field(
         default="BAAI/bge-small-en-v1.5", alias="EMBEDDING_MODEL_NAME"
