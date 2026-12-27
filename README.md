@@ -1,13 +1,3 @@
----
-title: Tomato AI Platform
-emoji: 🍅
-colorFrom: red
-colorTo: pink
-sdk: docker
-app_port: 7860
-short_description: OpenAI-compatible AI Gateway, Control Plane & Refund Agent
----
-
 # Tomato Internal AI Platform
 
 **Live Demo (Hugging Face Space):** https://shantanu007-tomato-ai-platform-acciojob.hf.space  
